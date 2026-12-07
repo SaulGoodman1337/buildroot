@@ -1,0 +1,1145 @@
+From 0b8af5a0b7ca216167111e276d385209c0b7c5c2 Mon Sep 17 00:00:00 2001
+From: SaulGoodman1337 <4953452+SaulGoodman1337@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 11:06:55 +0000
+Subject: [PATCH] plain_link: clear text control channel side channel in
+ passthrough
+
+In passthrough mode (MITM off) aa-proxy-rs cannot change or add
+encrypted frames, so an app on the phone has no way to reach a head
+unit through the dongle. Head units accept unencrypted frames on the
+control channel 0, and the frame header is always clear text.
+
+Add an optional side channel (plain_link, default off): WebSocket
+script_event messages on plain_link_topic (default "mib2link") are
+written to the head unit as unencrypted single frames 0x4D32 (text)
+and 0x4D34 (binary), and unencrypted 0x4D33 answers of the head unit
+are kept for the client instead of being forwarded to the phone. The
+client protocol is the one of the mib2link WASM hook (MITM mode).
+
+Safety: only whole single frames, written by the HU task between two
+frames, never while a fragmented control message from the phone is in
+flight, only after the phone sent an encrypted service frame. Binary
+requests only after the head unit answered the per-session "plain=1"
+hello in clear text, so a head unit without the extension never
+answers encrypted to something the phone does not know.
+
+Tested: unit tests (plain_link) and an end-to-end test of the
+passthrough loop with a recording device; cargo check in the default,
+--no-default-features and wasm-scripting configurations. Not yet on a
+device. Could affect: nothing with plain_link = false (default); the
+HU passthrough loop gets one more select branch that never fires then.
+---
+ README.md          |  37 +++
+ src/config.rs      |  11 +
+ src/lib.rs         |   1 +
+ src/mitm.rs        | 222 +++++++++++++++
+ src/plain_link.rs  | 685 +++++++++++++++++++++++++++++++++++++++++++++
+ src/web.rs         |  10 +
+ static/config.json |  11 +
+ 7 files changed, 977 insertions(+)
+ create mode 100644 src/plain_link.rs
+
+diff --git a/README.md b/README.md
+index 0f86ec6..51c931d 100644
+--- a/README.md
++++ b/README.md
+@@ -697,6 +697,43 @@ success: `GET /wasm-hooks` reports `name`, `size`, `loaded` and `error` for
+ each file. The engine must be running for these routes to accept requests.
+ Only upload hooks you trust: they execute with the configured hook limits.
+ 
++## Clear text side channel without MITM (`plain_link`)
++
++For head units that were modified to understand it, aa-proxy-rs can pass short
++messages between a WebSocket client (e.g. an app on the phone) and the head
++unit **in passthrough mode**, without MITM and without the head unit's TLS
++keys. The Android Auto session itself stays end-to-end encrypted.
++
++It uses the fact that the frame header (channel, flags, length) is never
++encrypted and that head units accept unencrypted frames on the control
++channel 0 (the version request and the TLS handshake use them):
++
++- `{"type":"script_event","topic":"mib2link","payload":"key=value"}` on `/ws`
++  queues a text message (printable ASCII, up to 200 bytes, newest value per
++  key wins). It is sent as an unencrypted single frame (channel 0, flags
++  `0x03`, message id `0x4D32`).
++- `"b:<base64>"` queues a binary request (message id `0x4D34`, up to 8200
++  bytes), `"get"` returns the collected answers of the head unit (message id
++  `0x4D33`, one base64 line each), `"?"` returns the status. The protocol is
++  the same as the one of the `mib2link` WASM hook in MITM mode.
++- Frames are only written between two whole frames, never while a fragmented
++  control message from the phone is in flight, and only after the phone sent
++  an encrypted service frame (TLS session up). Queued messages expire after
++  10 s.
++- Once per session a `plain=1` text goes first. Binary requests are sent only
++  after the head unit answered it with an unencrypted `0x4D33` (op 0). A head
++  unit without this extension never gets a binary request, so the phone never
++  sees an answer it does not know. Unencrypted `0x4D33` frames from the head
++  unit are consumed and not forwarded to the phone.
++
++```toml
++plain_link = true            # default: false
++plain_link_topic = "mib2link" # default
++```
++
++Leave it off for unmodified head units. Applies after an Android Auto
++reconnect. In MITM mode the topic is left to the WASM hooks.
++
+ ## Battery data from a WebSocket topic
+ 
+ `battery` is a reserved input topic. Its payload is a JSON string containing
+diff --git a/src/config.rs b/src/config.rs
+index 9204c41..c6f3929 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -704,6 +704,13 @@ pub struct AppConfig {
+     /// attempt after this long instead of the built-in 20 s. Clamped to 5-20. Default: 0.
+     pub bt_connect_attempt_timeout_secs: u16,
+     pub mitm: bool,
++    /// Clear text side channel to a modified head unit in passthrough mode
++    /// (MITM off): WebSocket topic `plain_link_topic` <-> unencrypted control
++    /// channel frames 0x4D32/0x4D34 (to the HU) and 0x4D33 (from the HU).
++    /// See src/plain_link.rs. Default: false.
++    pub plain_link: bool,
++    /// WebSocket topic of the clear text side channel. Default: "mib2link".
++    pub plain_link_topic: String,
+     /// TLS backend used for MITM: "rustls" (default) or "openssl".
+     /// rustls suits modern head units. Use "openssl" for legacy head units that
+     /// only offer suites rustls does not implement, e.g. TLS_RSA_WITH_AES_128_CBC_SHA.
+@@ -1208,6 +1215,8 @@ impl Default for AppConfig {
+             bt_connect_max_delay_secs: 15,
+             bt_connect_attempt_timeout_secs: 0,
+             mitm: false,
++            plain_link: false,
++            plain_link_topic: "mib2link".to_string(),
+             tls_backend: "rustls".into(),
+             dpi: 0,
+             audio_max_unacked: 0,
+@@ -1585,6 +1594,8 @@ impl AppConfig {
+         doc["bt_connect_max_delay_secs"] = value(self.bt_connect_max_delay_secs as i64);
+         doc["bt_connect_attempt_timeout_secs"] = value(self.bt_connect_attempt_timeout_secs as i64);
+         doc["mitm"] = value(self.mitm);
++        doc["plain_link"] = value(self.plain_link);
++        doc["plain_link_topic"] = value(&self.plain_link_topic);
+         doc["tls_backend"] = value(self.tls_backend.to_string());
+         doc["dpi"] = value(self.dpi as i64);
+         doc["audio_max_unacked"] = value(self.audio_max_unacked as i64);
+diff --git a/src/lib.rs b/src/lib.rs
+index 7a26d36..61a9328 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -38,6 +38,7 @@ pub mod overlay;
+ pub mod overlay_data_api;
+ pub mod overlay_vars;
+ pub mod packet_fragment;
++pub mod plain_link;
+ pub mod proxy;
+ #[cfg(feature = "wasm-scripting")]
+ pub mod script_wasm;
+diff --git a/src/mitm.rs b/src/mitm.rs
+index 1936f71..2b3f5a3 100644
+--- a/src/mitm.rs
++++ b/src/mitm.rs
+@@ -4280,6 +4280,45 @@ fn build_control_reply_on_channel(
+     }
+ }
+ 
++/// Marks the passthrough session of the clear text side channel; ends it on drop.
++struct PlainLinkSession(&'static crate::plain_link::PlainLink);
++
++impl PlainLinkSession {
++    fn start(link: &'static crate::plain_link::PlainLink) -> Self {
++        link.session_start();
++        PlainLinkSession(link)
++    }
++}
++
++impl Drop for PlainLinkSession {
++    fn drop(&mut self) {
++        self.0.session_end();
++    }
++}
++
++async fn plain_link_wait(link: Option<&'static crate::plain_link::PlainLink>) {
++    match link {
++        Some(l) => l.notified().await,
++        None => std::future::pending().await,
++    }
++}
++
++/// Writes the frames the side channel may send now (between two whole frames).
++async fn plain_link_inject<D: IoDeviceTrait>(
++    proxy_type: ProxyType,
++    link: &crate::plain_link::PlainLink,
++    device: &mut D,
++    bytes_written: &AtomicUsize,
++) -> Result<()> {
++    for pkt in link.take_injections() {
++        pkt.transmit(device).await.with_context(|| {
++            format!("proxy/{}: plain_link transmit failed", get_name(proxy_type))
++        })?;
++        bytes_written.fetch_add(HEADER_LENGTH + pkt.payload.len(), Ordering::Relaxed);
++    }
++    Ok(())
++}
++
+ /// main thread doing all packet processing of an endpoint/device
+ pub async fn proxy<D: IoDeviceTrait>(
+     proxy_type: ProxyType,
+@@ -4308,6 +4347,17 @@ pub async fn proxy<D: IoDeviceTrait>(
+ 
+     // in full_frames/passthrough mode we only directly pass packets from one endpoint to the other
+     if passthrough {
++        // optional clear text side channel to the head unit (src/plain_link.rs);
++        // only the HU-side task writes to the head unit, so it owns the injection
++        let link = (proxy_type == ProxyType::HeadUnit && cfg.plain_link).then(|| {
++            info!(
++                "{} plain_link: clear text side channel on, WebSocket topic <b>{}</>",
++                get_name(proxy_type),
++                cfg.plain_link_topic
++            );
++            crate::plain_link::global()
++        });
++        let _link_session = link.map(PlainLinkSession::start);
+         loop {
+             tokio::select! {
+             // handling data from opposite device's thread, which needs to be transmitted
+@@ -4315,6 +4365,9 @@ pub async fn proxy<D: IoDeviceTrait>(
+                 debug!("{} rx.recv", get_name(proxy_type));
+                 maybe_override_raw_control_protocol_version(proxy_type, "passthrough rx -> endpoint", &mut pkt, &cfg);
+                 let _ = pkt_debug(proxy_type, HexdumpLevel::RawOutput, hex_requested, &pkt, &cfg, None).await;
++                if let Some(l) = link {
++                    l.on_phone_frame(&pkt);
++                }
+ 
+                 pkt.transmit(&mut device)
+                     .await
+@@ -4323,16 +4376,33 @@ pub async fn proxy<D: IoDeviceTrait>(
+                 // Increment byte counters for statistics
+                 // fixme: compute final_len for precise stats
+                 bytes_written.fetch_add(HEADER_LENGTH + pkt.payload.len(), Ordering::Relaxed);
++
++                if let Some(l) = link {
++                    plain_link_inject(proxy_type, l, &mut device, &bytes_written).await?;
++                }
+             }
+ 
+             // handling input data from the reader thread
+             Some(mut pkt) = rxr.recv() => {
+                 debug!("{} rxr.recv", get_name(proxy_type));
++                if let Some(l) = link {
++                    if l.on_hu_frame(&pkt) {
++                        // answer of the head unit on the side channel: not for the phone
++                        continue;
++                    }
++                }
+                 maybe_override_raw_control_protocol_version(proxy_type, "passthrough endpoint -> tx", &mut pkt, &cfg);
+                 let _ = pkt_debug(proxy_type, HexdumpLevel::RawOutput, hex_requested, &pkt, &cfg, None).await;
+ 
+                 tx.send(pkt).await?;
+             }
++
++            // the WebSocket side queued something for the head unit
++            _ = plain_link_wait(link) => {
++                if let Some(l) = link {
++                    plain_link_inject(proxy_type, l, &mut device, &bytes_written).await?;
++                }
++            }
+             }
+         }
+     }
+@@ -5065,6 +5135,158 @@ mod tests {
+     use super::*;
+     use tokio::sync::mpsc;
+ 
++    /// Head unit stand-in: records every frame written to it.
++    struct RecordingDevice(Arc<Mutex<Vec<Vec<u8>>>>);
++
++    impl IoDeviceTrait for RecordingDevice {
++        async fn write_data(&mut self, buf: &[u8]) -> std::io::Result<usize> {
++            self.0.lock().unwrap().push(buf.to_vec());
++            Ok(buf.len())
++        }
++        async fn read_data(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
++            Ok(0)
++        }
++    }
++
++    fn frame(channel: u8, flags: u8, payload: &[u8]) -> Packet {
++        Packet {
++            channel,
++            flags,
++            final_length: None,
++            payload: payload.to_vec(),
++        }
++    }
++
++    /// Passthrough HU task with plain_link: text goes out as a clear text
++    /// single frame between whole phone frames, never inside a fragmented
++    /// control message, and clear text 0x4D33 answers never reach the phone.
++    #[tokio::test]
++    async fn passthrough_plain_link_end_to_end() {
++        let mut cfg = AppConfig::default();
++        cfg.mitm = false;
++        cfg.plain_link = true;
++        let written = Arc::new(Mutex::new(Vec::new()));
++        let (to_hu_tx, to_hu_rx) = mpsc::channel(16); // phone frames for the HU
++        let (from_hu_tx, from_hu_rx) = mpsc::channel(16); // frames read from the HU
++        let (to_phone_tx, mut to_phone_rx) = mpsc::channel(16); // forwarded to the phone side
++        let (ev_tx, _ev_rx) = mpsc::channel(1);
++        let (ws_tx, _) = tokio::sync::broadcast::channel(4);
++        let task = tokio::spawn(proxy(
++            ProxyType::HeadUnit,
++            RecordingDevice(written.clone()),
++            Arc::new(AtomicUsize::new(0)),
++            to_phone_tx,
++            to_hu_rx,
++            from_hu_rx,
++            Arc::new(RwLock::new(cfg)),
++            Arc::new(tokio::sync::Mutex::new(None)),
++            Arc::new(tokio::sync::Mutex::new(None)),
++            Arc::new(RwLock::new(None)),
++            Arc::new(RwLock::new(None)),
++            Arc::new(RwLock::new(None)),
++            ev_tx,
++            None,
++            None,
++            Arc::new(tokio::sync::Mutex::new(HashMap::new())),
++            Arc::new(tokio::sync::Mutex::new(HashMap::new())),
++            Arc::new(RwLock::new(Vec::new())),
++            ws_tx,
++        ));
++        let link = crate::plain_link::global();
++        let settle = || tokio::time::sleep(Duration::from_millis(50));
++        let n = |w: &Arc<Mutex<Vec<Vec<u8>>>>| w.lock().unwrap().len();
++
++        // queued before the TLS session is up: nothing is injected
++        settle().await;
++        assert!(link.ws_request("limit=80 osm").starts_with("ok aa=0"));
++        to_hu_tx
++            .send(frame(0, 0x03, &[0, 1, 0, 1, 0, 6]))
++            .await
++            .unwrap(); // version request
++        settle().await;
++        assert_eq!(n(&written), 1);
++
++        // phone opens a fragmented control message, then video: still nothing
++        to_hu_tx
++            .send(frame(0, ENCRYPTED | FRAME_TYPE_FIRST, &[1; 8]))
++            .await
++            .unwrap();
++        to_hu_tx
++            .send(frame(
++                3,
++                ENCRYPTED | FRAME_TYPE_FIRST | FRAME_TYPE_LAST,
++                &[2; 8],
++            ))
++            .await
++            .unwrap();
++        settle().await;
++        assert_eq!(n(&written), 3);
++        // last fragment: hello + text follow right after it
++        to_hu_tx
++            .send(frame(0, ENCRYPTED | FRAME_TYPE_LAST, &[3; 8]))
++            .await
++            .unwrap();
++        settle().await;
++        {
++            let w = written.lock().unwrap();
++            assert_eq!(w.len(), 6);
++            assert_eq!(&w[3][..2], &[0, ENCRYPTED | FRAME_TYPE_LAST]);
++            assert_eq!(
++                w[4],
++                [&[0u8, 0x03, 0, 9, 0x4D, 0x32][..], b"plain=1"].concat()
++            );
++            assert_eq!(
++                w[5],
++                [&[0u8, 0x03, 0, 14, 0x4D, 0x32][..], b"limit=80 osm"].concat()
++            );
++        }
++
++        // woken by the WebSocket side without a phone frame
++        link.ws_request("nav=S 1");
++        settle().await;
++        assert_eq!(
++            written.lock().unwrap()[6],
++            [&[0u8, 0x03, 0, 9, 0x4D, 0x32][..], b"nav=S 1"].concat()
++        );
++
++        // HU: clear text hello answer + file answer are consumed, video is forwarded
++        from_hu_tx
++            .send(frame(0, 0x03, &[0x4D, 0x33, 0, 0, 0, 0, b'R']))
++            .await
++            .unwrap();
++        from_hu_tx
++            .send(frame(
++                3,
++                ENCRYPTED | FRAME_TYPE_FIRST | FRAME_TYPE_LAST,
++                &[9; 4],
++            ))
++            .await
++            .unwrap();
++        from_hu_tx
++            .send(frame(0, 0x03, &[0x4D, 0x33, 1, 0, 5, 0, b'o', b'k']))
++            .await
++            .unwrap();
++        settle().await;
++        let fwd = to_phone_rx.try_recv().unwrap();
++        assert_eq!(fwd.channel, 3);
++        assert!(
++            to_phone_rx.try_recv().is_err(),
++            "side channel answers must not reach the phone"
++        );
++        assert!(link.ws_request("?").contains(" pr=1 "));
++        assert!(link.ws_request("get").starts_with("r 1 more=0\nAQAFAG9r"));
++
++        // binary request now goes out as clear text 0x4D34
++        link.ws_request("b:AQAG");
++        settle().await;
++        assert_eq!(
++            written.lock().unwrap().last().unwrap(),
++            &vec![0u8, 0x03, 0, 5, 0x4D, 0x34, 1, 0, 6]
++        );
++
++        task.abort();
++    }
++
+     fn test_ctx() -> ModifyContext {
+         let (ev_tx, _) = mpsc::channel(1);
+         ModifyContext {
+diff --git a/src/plain_link.rs b/src/plain_link.rs
+new file mode 100644
+index 0000000..1c8f4d3
+--- /dev/null
++++ b/src/plain_link.rs
+@@ -0,0 +1,685 @@
++//! plain_link: a small side channel between a phone app and the head unit
++//! that works WITHOUT MITM (passthrough mode).
++//!
++//! Background: in passthrough mode the payload of nearly every frame is TLS
++//! encrypted between phone and head unit, but the 4-byte frame header
++//! (channel, flags, length) is always clear text and the frame flag 0x08
++//! (`ENCRYPTED`) marks each encrypted frame. Android Auto head units accept
++//! unencrypted frames on the control channel 0 (version request and the TLS
++//! handshake itself travel that way). A head unit that is modified to
++//! understand them can therefore receive extra unencrypted control messages
++//! from aa-proxy-rs, and answer with unencrypted control messages, while the
++//! real AA session stays end-to-end encrypted and untouched.
++//!
++//! Message ids (control channel, far away from the ids AA uses, 1..26 and
++//! 0x8000+ for vendor services):
++//!   0x4D32  text "key=value" (printable ASCII, max 200 bytes)  aa-proxy -> HU
++//!   0x4D34  binary request (op u8, seq u16 BE, args)            aa-proxy -> HU
++//!   0x4D33  answer (op u8, seq u16 BE, status i8, data)         HU -> aa-proxy
++//!
++//! The protocol is the one of the `mib2link` WASM hook (MITM mode), so a
++//! client works the same way with either: WebSocket `/ws`,
++//! `{"type":"script_event","topic":"<plain_link_topic>","payload":...}`:
++//!   "key=value"   queue a text message (newest value per key wins)
++//!   "b:<base64>"  queue a binary request
++//!   "get"         fetch the answers of the head unit collected so far
++//!   "?"           status
++//!
++//! Safety rules for injected frames (see `PlainLink::take_injections`):
++//! - only complete single frames (FIRST|LAST), never fragmented;
++//! - never while a fragmented control channel message from the phone towards
++//!   the head unit is in flight (the head unit checks the fragment sequence
++//!   per channel);
++//! - only after the phone sent an encrypted frame on a service channel, i.e.
++//!   the TLS session and service discovery are done;
++//! - binary requests only after the head unit confirmed that it answers in
++//!   clear text (reply to the `plain=1` hello). A head unit that does not
++//!   know this extension would answer encrypted, and the phone would get a
++//!   control message it does not know.
++//! Unencrypted 0x4D33 frames from the head unit are consumed here and never
++//! reach the phone.
++
++use crate::mitm::{Packet, ENCRYPTED, FRAME_TYPE_FIRST, FRAME_TYPE_LAST};
++use std::collections::VecDeque;
++use std::sync::{Mutex, OnceLock};
++use std::time::Instant;
++
++pub const LINK_MSG_ID: u16 = 0x4D32;
++pub const REPLY_MSG_ID: u16 = 0x4D33;
++pub const BIN_MSG_ID: u16 = 0x4D34;
++/// Text sent once per session before the first queued message.
++pub const HELLO: &str = "plain=1";
++/// op of the head unit's answer to the hello.
++pub const OP_HELLO: u8 = 0;
++
++const MAX_TEXT: usize = 200;
++const MAX_QUEUE: usize = 8;
++const MAX_BIN: usize = 48;
++const MAX_BIN_LEN: usize = 8200;
++const BIN_PER_TURN: usize = 8;
++const MAX_OUT: usize = 256;
++const MAX_GET: usize = 96 * 1024;
++const MAX_REPLY: usize = 64 * 1024;
++/// A queued value older than this is not sent any more (no AA session).
++const MAX_AGE_MS: u128 = 10_000;
++/// The session counts as live while the phone sent a service frame this recently.
++const LIVE_MS: u128 = 3_000;
++
++struct Entry {
++    key: String,
++    text: String,
++    at: Instant,
++}
++
++#[derive(Default)]
++struct State {
++    queue: Vec<Entry>,
++    bin: VecDeque<(Vec<u8>, Instant)>,
++    out: VecDeque<Vec<u8>>,
++    // per session
++    session: bool,
++    ready: bool,
++    ch0_open: bool,
++    hello_sent: bool,
++    plain_ack: bool,
++    last_md: Option<Instant>,
++    rx_frag: Option<Vec<u8>>,
++    // counters (wrapping)
++    rx: u32,
++    tx: u32,
++    old: u32,
++    md: u32,
++    hu: u32,
++    btx: u32,
++    brx: u32,
++    blost: u32,
++    sessions: u32,
++}
++
++pub struct PlainLink {
++    state: Mutex<State>,
++    notify: tokio::sync::Notify,
++}
++
++static GLOBAL: OnceLock<PlainLink> = OnceLock::new();
++
++/// The process-wide instance (one HU connection at a time).
++pub fn global() -> &'static PlainLink {
++    GLOBAL.get_or_init(PlainLink::new)
++}
++
++/// Is the WebSocket topic ours, given the current config?
++/// Only in passthrough: with MITM the `mib2link` WASM hook does the job.
++pub fn handles(cfg: &crate::config::AppConfig, topic: &str) -> bool {
++    cfg.plain_link
++        && (!cfg.mitm || cfg.runtime_mitm_failed)
++        && !cfg.plain_link_topic.is_empty()
++        && topic == cfg.plain_link_topic
++}
++
++fn frame(id: u16, body: &[u8]) -> Packet {
++    let mut payload = Vec::with_capacity(2 + body.len());
++    payload.extend_from_slice(&id.to_be_bytes());
++    payload.extend_from_slice(body);
++    Packet {
++        channel: 0,
++        // clear text single frame: no ENCRYPTED, no CONTROL bit (as the
++        // version request/handshake frames on channel 0)
++        flags: FRAME_TYPE_FIRST | FRAME_TYPE_LAST,
++        final_length: None,
++        payload,
++    }
++}
++
++/// "key=value": key [a-z0-9_]{1,16}, whole text printable ASCII, at most 200 bytes.
++fn parse(text: &str) -> Option<(&str, &str)> {
++    let t = text.trim();
++    if t.is_empty() || t.len() > MAX_TEXT || !t.bytes().all(|b| (0x20..0x7f).contains(&b)) {
++        return None;
++    }
++    let (k, v) = t.split_once('=')?;
++    if k.is_empty()
++        || k.len() > 16
++        || !k
++            .bytes()
++            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
++    {
++        return None;
++    }
++    Some((k, v))
++}
++
++const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
++
++fn b64_enc(d: &[u8], out: &mut String) {
++    for c in d.chunks(3) {
++        let n = (c[0] as u32) << 16
++            | (*c.get(1).unwrap_or(&0) as u32) << 8
++            | *c.get(2).unwrap_or(&0) as u32;
++        out.push(B64[(n >> 18) as usize & 63] as char);
++        out.push(B64[(n >> 12) as usize & 63] as char);
++        out.push(if c.len() > 1 {
++            B64[(n >> 6) as usize & 63] as char
++        } else {
++            '='
++        });
++        out.push(if c.len() > 2 {
++            B64[n as usize & 63] as char
++        } else {
++            '='
++        });
++    }
++}
++
++fn b64_dec(t: &str) -> Option<Vec<u8>> {
++    let t = t.trim().trim_end_matches('=');
++    let mut out = Vec::with_capacity(t.len() * 3 / 4);
++    let (mut acc, mut bits) = (0u32, 0u32);
++    for b in t.bytes() {
++        let v = match b {
++            b'A'..=b'Z' => b - b'A',
++            b'a'..=b'z' => b - b'a' + 26,
++            b'0'..=b'9' => b - b'0' + 52,
++            b'+' | b'-' => 62,
++            b'/' | b'_' => 63,
++            _ => return None,
++        } as u32;
++        acc = acc << 6 | v;
++        bits += 6;
++        if bits >= 8 {
++            bits -= 8;
++            out.push((acc >> bits) as u8);
++        }
++    }
++    Some(out)
++}
++
++impl Default for PlainLink {
++    fn default() -> Self {
++        Self::new()
++    }
++}
++
++impl PlainLink {
++    pub fn new() -> Self {
++        Self {
++            state: Mutex::new(State::default()),
++            notify: tokio::sync::Notify::new(),
++        }
++    }
++
++    fn st(&self) -> std::sync::MutexGuard<'_, State> {
++        self.state.lock().unwrap_or_else(|e| e.into_inner())
++    }
++
++    /// Resolves when the WebSocket side queued something.
++    pub async fn notified(&self) {
++        self.notify.notified().await
++    }
++
++    /// A new HU connection runs in passthrough mode.
++    pub fn session_start(&self) {
++        let mut s = self.st();
++        s.session = true;
++        s.ready = false;
++        s.ch0_open = false;
++        s.hello_sent = false;
++        s.plain_ack = false;
++        s.last_md = None;
++        s.rx_frag = None;
++        s.sessions = s.sessions.wrapping_add(1);
++    }
++
++    pub fn session_end(&self) {
++        let mut s = self.st();
++        s.session = false;
++        s.ready = false;
++        s.ch0_open = false;
++        s.rx_frag = None;
++    }
++
++    /// Every frame from the phone, before it is written to the head unit.
++    pub fn on_phone_frame(&self, pkt: &Packet) {
++        let mut s = self.st();
++        if pkt.channel == 0 {
++            if pkt.flags & FRAME_TYPE_LAST != 0 {
++                s.ch0_open = false;
++            } else if pkt.flags & FRAME_TYPE_FIRST != 0 {
++                s.ch0_open = true;
++            }
++            return;
++        }
++        if pkt.flags & ENCRYPTED != 0 && pkt.flags & FRAME_TYPE_LAST != 0 {
++            s.ready = true;
++            s.md = s.md.wrapping_add(1);
++            s.last_md = Some(Instant::now());
++        }
++    }
++
++    /// Frames to write to the head unit now (right after a phone frame, or
++    /// when woken by `notified`). Empty while it is not safe.
++    pub fn take_injections(&self) -> Vec<Packet> {
++        let mut s = self.st();
++        if !s.session || !s.ready || s.ch0_open {
++            return Vec::new();
++        }
++        // drop what is too old
++        let before = s.queue.len() + s.bin.len();
++        s.queue.retain(|e| e.at.elapsed().as_millis() <= MAX_AGE_MS);
++        s.bin
++            .retain(|(_, at)| at.elapsed().as_millis() <= MAX_AGE_MS);
++        let dropped = before - s.queue.len() - s.bin.len();
++        s.old = s.old.wrapping_add(dropped as u32);
++        if s.queue.is_empty() && s.bin.is_empty() {
++            return Vec::new();
++        }
++        let mut out = Vec::new();
++        if !s.hello_sent {
++            s.hello_sent = true;
++            out.push(frame(LINK_MSG_ID, HELLO.as_bytes()));
++        }
++        for e in std::mem::take(&mut s.queue) {
++            s.tx = s.tx.wrapping_add(1);
++            out.push(frame(LINK_MSG_ID, e.text.as_bytes()));
++        }
++        if s.plain_ack {
++            for _ in 0..BIN_PER_TURN {
++                let Some((b, _)) = s.bin.pop_front() else {
++                    break;
++                };
++                s.btx = s.btx.wrapping_add(1);
++                out.push(frame(BIN_MSG_ID, &b));
++            }
++        }
++        out
++    }
++
++    /// Every frame from the head unit. Returns true if the frame belongs to
++    /// this side channel and must NOT be forwarded to the phone.
++    pub fn on_hu_frame(&self, pkt: &Packet) -> bool {
++        let mut s = self.st();
++        if pkt.channel != 0 || pkt.flags & ENCRYPTED != 0 {
++            if pkt.channel != 0 && pkt.flags & ENCRYPTED != 0 && pkt.flags & FRAME_TYPE_LAST != 0 {
++                s.hu = s.hu.wrapping_add(1);
++            }
++            return false;
++        }
++        // clear text control channel frame
++        if let Some(mut buf) = s.rx_frag.take() {
++            if pkt.flags & FRAME_TYPE_FIRST != 0 {
++                // a new message starts: the old one was cut off, drop it
++                s.blost = s.blost.wrapping_add(1);
++            } else {
++                if buf.len() + pkt.payload.len() <= MAX_REPLY {
++                    buf.extend_from_slice(&pkt.payload);
++                    if pkt.flags & FRAME_TYPE_LAST != 0 {
++                        Self::answer(&mut s, &buf[2..]);
++                    } else {
++                        s.rx_frag = Some(buf);
++                    }
++                } else {
++                    s.blost = s.blost.wrapping_add(1);
++                }
++                return true;
++            }
++        }
++        if pkt.payload.len() < 2 || pkt.payload[0..2] != REPLY_MSG_ID.to_be_bytes() {
++            return false; // version response, TLS handshake, ...
++        }
++        let first = pkt.flags & FRAME_TYPE_FIRST != 0;
++        let last = pkt.flags & FRAME_TYPE_LAST != 0;
++        if first && last {
++            Self::answer(&mut s, &pkt.payload[2..]);
++        } else if first {
++            s.rx_frag = Some(pkt.payload.clone());
++        }
++        true
++    }
++
++    fn answer(s: &mut State, a: &[u8]) {
++        if a.len() < 4 {
++            return;
++        }
++        if a[0] == OP_HELLO {
++            s.plain_ack = true;
++            return;
++        }
++        if s.out.len() < MAX_OUT {
++            s.out.push_back(a.to_vec());
++            s.brx = s.brx.wrapping_add(1);
++        } else {
++            s.blost = s.blost.wrapping_add(1);
++        }
++    }
++
++    fn status(s: &State, head: &str) -> String {
++        let live = match s.last_md {
++            Some(t) if s.session && t.elapsed().as_millis() < LIVE_MS => 1,
++            _ => 0,
++        };
++        format!(
++            "{head} aa={live} q={} rx={} tx={} old={} md={} hu={} bq={} btx={} ob={} brx={} blost={} pl=1 pr={} ss={}",
++            s.queue.len(),
++            s.rx,
++            s.tx,
++            s.old,
++            s.md,
++            s.hu,
++            s.bin.len(),
++            s.btx,
++            s.out.len(),
++            s.brx,
++            s.blost,
++            s.plain_ack as u8,
++            s.sessions
++        )
++    }
++
++    /// WebSocket request on our topic; the answer goes back to the client.
++    pub fn ws_request(&self, payload: &str) -> String {
++        let resp = {
++            let mut s = self.st();
++            let t = payload.trim();
++            if t == "?" {
++                return Self::status(&s, "ok");
++            }
++            if t == "get" {
++                let mut r = String::new();
++                let mut n = 0;
++                while let Some(a) = s.out.front() {
++                    if !r.is_empty() && r.len() + a.len() * 4 / 3 + 8 > MAX_GET {
++                        break;
++                    }
++                    let a = s.out.pop_front().unwrap();
++                    r.push('\n');
++                    b64_enc(&a, &mut r);
++                    n += 1;
++                }
++                return format!("r {n} more={}{}", s.out.len(), r);
++            }
++            if let Some(b) = t.strip_prefix("b:") {
++                let Some(d) = b64_dec(b) else {
++                    return Self::status(&s, "err bad-base64");
++                };
++                if d.len() < 3 || d.len() > MAX_BIN_LEN {
++                    return Self::status(&s, "err bad-length");
++                }
++                if s.bin.len() >= MAX_BIN {
++                    return Self::status(&s, "err queue-full");
++                }
++                s.bin.push_back((d, Instant::now()));
++                Self::status(&s, "ok")
++            } else {
++                let Some((key, _)) = parse(payload) else {
++                    return Self::status(&s, "err bad-message");
++                };
++                if key == "plain" {
++                    // reserved for the hello
++                    return Self::status(&s, "err bad-message");
++                }
++                let e = Entry {
++                    key: key.to_string(),
++                    text: payload.trim().to_string(),
++                    at: Instant::now(),
++                };
++                s.rx = s.rx.wrapping_add(1);
++                if let Some(old) = s.queue.iter_mut().find(|q| q.key == e.key) {
++                    *old = e;
++                } else if s.queue.len() < MAX_QUEUE {
++                    s.queue.push(e);
++                } else {
++                    return Self::status(&s, "err queue-full");
++                }
++                Self::status(&s, "ok")
++            }
++        };
++        self.notify.notify_one();
++        resp
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn pkt(channel: u8, flags: u8, payload: &[u8]) -> Packet {
++        Packet {
++            channel,
++            flags,
++            final_length: None,
++            payload: payload.to_vec(),
++        }
++    }
++
++    const ENC_LAST: u8 = ENCRYPTED | FRAME_TYPE_FIRST | FRAME_TYPE_LAST;
++
++    fn live() -> PlainLink {
++        let l = PlainLink::new();
++        l.session_start();
++        l.on_phone_frame(&pkt(3, ENC_LAST, &[0; 10]));
++        l
++    }
++
++    fn reply(op: u8, seq: u16, st: i8, data: &[u8]) -> Packet {
++        let mut p = vec![0x4D, 0x33, op, (seq >> 8) as u8, seq as u8, st as u8];
++        p.extend_from_slice(data);
++        pkt(0, FRAME_TYPE_FIRST | FRAME_TYPE_LAST, &p)
++    }
++
++    #[test]
++    fn nothing_before_tls_session_is_up() {
++        let l = PlainLink::new();
++        l.session_start();
++        assert!(l.ws_request("limit=80 osm").starts_with("ok aa=0"));
++        // handshake frames on channel 0 and unencrypted service frames do not count
++        l.on_phone_frame(&pkt(0, FRAME_TYPE_FIRST | FRAME_TYPE_LAST, &[0, 3, 1]));
++        l.on_phone_frame(&pkt(2, FRAME_TYPE_FIRST | FRAME_TYPE_LAST, &[0; 4]));
++        assert!(l.take_injections().is_empty());
++        l.on_phone_frame(&pkt(2, ENC_LAST, &[0; 4]));
++        assert_eq!(l.take_injections().len(), 2); // hello + text
++    }
++
++    #[test]
++    fn text_frame_format() {
++        let l = live();
++        assert!(l.ws_request("limit=80 osm").starts_with("ok aa=1 q=1 rx=1"));
++        let f = l.take_injections();
++        assert_eq!(f.len(), 2);
++        for p in &f {
++            assert_eq!(p.channel, 0);
++            assert_eq!(p.flags, 0x03, "clear text single frame");
++            assert_eq!(p.final_length, None);
++            assert_eq!(&p.payload[0..2], &[0x4D, 0x32]);
++        }
++        assert_eq!(&f[0].payload[2..], b"plain=1");
++        assert_eq!(&f[1].payload[2..], b"limit=80 osm");
++        // hello only once per session
++        l.ws_request("limit=50 osm");
++        let f = l.take_injections();
++        assert_eq!(f.len(), 1);
++        assert_eq!(&f[0].payload[2..], b"limit=50 osm");
++    }
++
++    #[test]
++    fn newest_value_per_key_wins() {
++        let l = live();
++        l.ws_request("limit=80 osm");
++        l.ws_request("limit=100 osm");
++        l.ws_request("nav=S 1");
++        let f = l.take_injections();
++        let texts: Vec<_> = f
++            .iter()
++            .map(|p| String::from_utf8_lossy(&p.payload[2..]).to_string())
++            .collect();
++        assert_eq!(texts, vec!["plain=1", "limit=100 osm", "nav=S 1"]);
++    }
++
++    #[test]
++    fn rejects_bad_text_and_reserved_key() {
++        let l = live();
++        assert!(l.ws_request("Limit=80").starts_with("err bad-message"));
++        assert!(l.ws_request("noequals").starts_with("err bad-message"));
++        assert!(l.ws_request("plain=0").starts_with("err bad-message"));
++        assert!(l
++            .ws_request(&format!("k={}", "x".repeat(250)))
++            .starts_with("err bad-message"));
++        assert!(l.ws_request("k=\u{e4}").starts_with("err bad-message"));
++        assert!(l.take_injections().is_empty());
++    }
++
++    #[test]
++    fn fragment_guard_on_control_channel() {
++        let l = live();
++        l.ws_request("limit=80 osm");
++        // phone starts a fragmented control message
++        l.on_phone_frame(&pkt(0, ENCRYPTED | FRAME_TYPE_FIRST, &[0; 100]));
++        assert!(l.take_injections().is_empty());
++        // middle fragment
++        l.on_phone_frame(&pkt(0, ENCRYPTED, &[0; 100]));
++        assert!(l.take_injections().is_empty());
++        // video frames in between do not end it
++        l.on_phone_frame(&pkt(3, ENC_LAST, &[0; 100]));
++        assert!(l.take_injections().is_empty());
++        // last fragment closes it
++        l.on_phone_frame(&pkt(0, ENCRYPTED | FRAME_TYPE_LAST, &[0; 100]));
++        assert_eq!(l.take_injections().len(), 2);
++    }
++
++    #[test]
++    fn binary_waits_for_hello_answer() {
++        let l = live();
++        assert!(l.ws_request("b:AQAB").starts_with("ok aa=1")); // INFO seq 1
++        let f = l.take_injections();
++        assert_eq!(
++            f.len(),
++            1,
++            "only the hello, no binary before the HU confirmed clear text answers"
++        );
++        assert_eq!(&f[0].payload[2..], b"plain=1");
++        assert!(l.take_injections().is_empty());
++        // HU answers the hello in clear text: consumed, not forwarded, not in the outbox
++        assert!(l.on_hu_frame(&reply(0, 0, 0, b"RC59-AA7D")));
++        assert!(l.ws_request("?").contains(" pr=1 "));
++        assert!(l.ws_request("get").starts_with("r 0 more=0"));
++        let f = l.take_injections();
++        assert_eq!(f.len(), 1);
++        assert_eq!(f[0].flags, 0x03);
++        assert_eq!(f[0].payload, vec![0x4D, 0x34, 1, 0, 1]);
++    }
++
++    #[test]
++    fn binary_rate_and_queue_limits() {
++        let l = live();
++        l.ws_request("k=v");
++        l.take_injections();
++        l.on_hu_frame(&reply(0, 0, 0, b"x"));
++        for _ in 0..MAX_BIN {
++            assert!(l.ws_request("b:AQAB").starts_with("ok"));
++        }
++        assert!(l.ws_request("b:AQAB").starts_with("err queue-full"));
++        assert!(l.ws_request("b:A").starts_with("err bad-length"));
++        assert!(l.ws_request("b:**").starts_with("err bad-base64"));
++        assert_eq!(l.take_injections().len(), BIN_PER_TURN);
++        assert!(l
++            .ws_request("?")
++            .contains(&format!(" bq={} ", MAX_BIN - BIN_PER_TURN)));
++    }
++
++    #[test]
++    fn return_channel_single_frame() {
++        let l = live();
++        assert!(l.on_hu_frame(&reply(1, 7, 0, b"RC59-AA7D card=/sdc1")));
++        let r = l.ws_request("get");
++        let mut lines = r.lines();
++        assert_eq!(lines.next(), Some("r 1 more=0"));
++        let d = b64_dec(lines.next().unwrap()).unwrap();
++        assert_eq!(&d[0..4], &[1, 0, 7, 0]);
++        assert_eq!(&d[4..], b"RC59-AA7D card=/sdc1");
++        assert!(l.ws_request("get").starts_with("r 0 more=0"));
++    }
++
++    #[test]
++    fn return_channel_fragmented() {
++        let l = live();
++        let mut first = vec![0x4D, 0x33, 2, 0, 9, 1];
++        first.extend_from_slice(&[0xAA; 100]);
++        assert!(l.on_hu_frame(&Packet {
++            channel: 0,
++            flags: FRAME_TYPE_FIRST,
++            final_length: Some(306),
++            payload: first
++        }));
++        assert!(l.on_hu_frame(&pkt(0, 0, &[0xBB; 100])));
++        // an encrypted HU frame in between is forwarded and does not disturb
++        assert!(!l.on_hu_frame(&pkt(3, ENC_LAST, &[0; 8])));
++        assert!(l.on_hu_frame(&pkt(0, FRAME_TYPE_LAST, &[0xCC; 100])));
++        let r = l.ws_request("get");
++        let d = b64_dec(r.lines().nth(1).unwrap()).unwrap();
++        assert_eq!(d.len(), 4 + 300);
++        assert_eq!(&d[0..4], &[2, 0, 9, 1]);
++        assert_eq!(d[4], 0xAA);
++        assert_eq!(d[303], 0xCC);
++    }
++
++    #[test]
++    fn foreign_hu_frames_are_forwarded() {
++        let l = live();
++        // encrypted control message (also an encrypted 0x4D33 of an old head unit)
++        assert!(!l.on_hu_frame(&pkt(0, ENC_LAST, &[0x4D, 0x33, 1, 0, 1, 0])));
++        // clear text version response / TLS handshake
++        assert!(!l.on_hu_frame(&pkt(
++            0,
++            FRAME_TYPE_FIRST | FRAME_TYPE_LAST,
++            &[0x00, 0x02, 0, 1, 0, 6, 0]
++        )));
++        assert!(!l.on_hu_frame(&pkt(
++            0,
++            FRAME_TYPE_FIRST | FRAME_TYPE_LAST,
++            &[0x00, 0x03, 0x16, 3, 3]
++        )));
++        // video
++        assert!(!l.on_hu_frame(&pkt(3, ENC_LAST, &[0; 100])));
++        assert!(!l.on_hu_frame(&pkt(0, FRAME_TYPE_FIRST | FRAME_TYPE_LAST, &[0x4D])));
++    }
++
++    #[test]
++    fn new_session_resets_handshake_state() {
++        let l = live();
++        l.ws_request("k=v");
++        l.take_injections();
++        l.on_hu_frame(&reply(0, 0, 0, b"x"));
++        l.session_end();
++        assert!(l.ws_request("?").starts_with("ok aa=0"));
++        l.ws_request("b:AQAB");
++        assert!(l.take_injections().is_empty(), "nothing without a session");
++        l.session_start();
++        assert!(l.take_injections().is_empty(), "not ready yet");
++        l.on_phone_frame(&pkt(3, ENC_LAST, &[0; 4]));
++        let f = l.take_injections();
++        assert_eq!(f.len(), 1, "hello again, binary waits for the new answer");
++        assert_eq!(&f[0].payload[2..], b"plain=1");
++        assert!(l.ws_request("?").contains(" pr=0 "));
++    }
++
++    #[test]
++    fn status_matches_hook_fields() {
++        let l = live();
++        let s = l.ws_request("?");
++        for f in [
++            "aa=", "q=", "rx=", "tx=", "old=", "md=", "hu=", "bq=", "btx=", "ob=", "brx=",
++            "blost=", "pl=1", "pr=",
++        ] {
++            assert!(s.contains(&format!(" {f}")), "{f} missing in {s}");
++        }
++    }
++
++    #[test]
++    fn base64_roundtrip() {
++        for n in 0..20usize {
++            let d: Vec<u8> = (0..n as u8).map(|i| i.wrapping_mul(37)).collect();
++            let mut s = String::new();
++            b64_enc(&d, &mut s);
++            assert_eq!(b64_dec(&s).unwrap(), d);
++        }
++    }
++}
+diff --git a/src/web.rs b/src/web.rs
+index c10fc79..46d718b 100644
+--- a/src/web.rs
++++ b/src/web.rs
+@@ -2843,6 +2843,16 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
+                                     break;
+                                 }
+                             }
++                            Ok(ClientWsMessage::ScriptEvent { topic, payload }) if crate::plain_link::handles(&*state.config.read().await, &topic) => {
++                                // clear text side channel to the head unit (passthrough mode)
++                                let msg = ServerWsMessage::Event {
++                                    payload: crate::plain_link::global().ws_request(&payload),
++                                    topic,
++                                };
++                                if sender.send(Message::Text(serde_json::to_string(&msg).unwrap())).await.is_err() {
++                                    break;
++                                }
++                            }
+                             Ok(ClientWsMessage::ScriptEvent { topic, payload }) => {
+                                 match run_wasm_ws_hooks(topic.clone(), payload.clone(), state.clone()).await {
+                                     Ok(Some(response_payload)) => {
+diff --git a/static/config.json b/static/config.json
+index 6c0eb6b..2beebc5 100644
+--- a/static/config.json
++++ b/static/config.json
+@@ -397,6 +397,17 @@
+           "typ": "integer",
+           "description": "Delay the launch of `aa-proxy-rs` by a specified number of seconds (range: 0–254). Default: 0. Intended for specific scenarios (e.g. non-standard head units).",
+           "advanced": true
++        },
++        "plain_link": {
++          "typ": "boolean",
++          "description": "Passthrough mode only (MITM off). Clear text side channel between a WebSocket client (topic `plain_link_topic`, same protocol as the `mib2link` WASM hook) and a head unit that was modified to understand it: queued messages go to the head unit as unencrypted control channel frames 0x4D32/0x4D34, its unencrypted 0x4D33 answers are kept for the client and never reach the phone. The AA session itself stays end-to-end encrypted. Only single frames, never inside a fragmented control message, only after the TLS session is up. Leave off for normal head units. Default: false. Applies after an Android Auto reconnect.",
++          "advanced": true
++        },
++        "plain_link_topic": {
++          "typ": "string",
++          "description": "WebSocket topic of the clear text side channel (`plain_link`). Default: mib2link.",
++          "requires": "plain_link",
++          "advanced": true
+         }
+       }
+     },
+-- 
+2.43.0
+

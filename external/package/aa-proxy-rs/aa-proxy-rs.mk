@@ -1,4 +1,8 @@
-AA_PROXY_RS_VERSION = main
+# Pinned to the upstream commit 0001-plain_link-*.patch is made against
+# (plain_link: clear text control channel side channel in passthrough,
+# MIB2 app <-> radio link without MITM). Move both together; the patch is
+# meant as an upstream contribution and goes away once it is merged.
+AA_PROXY_RS_VERSION = 35a266dd31d2b2085053963de4ec38cf7b8dd0fe
 AA_PROXY_RS_SITE = https://github.com/aa-proxy/aa-proxy-rs.git
 AA_PROXY_RS_SITE_METHOD = git
 
