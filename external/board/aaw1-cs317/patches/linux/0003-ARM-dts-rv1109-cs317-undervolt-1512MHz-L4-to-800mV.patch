@@ -1,0 +1,32 @@
+From: Daniel Kromberg <4953452+SaulGoodman1337@users.noreply.github.com>
+Subject: [PATCH] ARM: dts: rv1109-cs317: undervolt 1512 MHz (bin L4) to 800 mV
+
+Applies on top of 0002 (OPP max voltage fix). Lowers only the target and
+min voltage of the 1512 MHz OPP for the PVTM bin L4 from 900 mV to
+800 mV (uv100). The max cell stays at 950 mV, the vdd-arm regulator
+range is untouched.
+
+Why only L4: the dongle in use selects pvtm-volt-sel=4 (dmesg), and with
+the performance governor only the 1512 MHz OPP is used. Chips that land
+in L0..L3 keep Rockchip's voltages.
+
+Tested by the owner on AAWireless 1 (CS317) as runtime DTB since
+2026-12-04 21:56 (opp950-uv100, 1512 MHz at 800 mV, Android Auto ok).
+A long stability test (uv-stabtest.sh 30 min) and a drive are still open.
+800 mV is 100 mV below Rockchip's lowest bin for 1512 MHz: too little
+voltage shows up as silent calculation errors (broken packets, TLS
+errors, dropped connections), not only as crashes. Go back to 0002
+alone (900 mV) if any of that appears.
+
+---
+--- a/arch/arm/boot/dts/rv1109-cs317.dts
++++ b/arch/arm/boot/dts/rv1109-cs317.dts
+@@ -274,7 +274,7 @@
+ 		opp-microvolt-L1 = <975000 975000 950000>;
+ 		opp-microvolt-L2 = <950000 950000 950000>;
+ 		opp-microvolt-L3 = <925000 925000 950000>;
+-		opp-microvolt-L4 = <900000 900000 950000>;
++		opp-microvolt-L4 = <800000 800000 950000>;
+ 	};
+ };
+ 

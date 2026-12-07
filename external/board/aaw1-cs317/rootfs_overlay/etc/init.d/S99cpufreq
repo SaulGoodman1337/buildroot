@@ -1,0 +1,14 @@
+#!/bin/sh
+# CS317: keep the CPU at 1512 MHz (governor performance) and log the state.
+# The kernel already defaults to performance (kernel.config); this script
+# only re-applies it and logs governor, frequency and the PVTM voltage bin
+# (the 800 mV undervolt in the DTS applies to bin L4 only).
+p=/sys/devices/system/cpu/cpufreq/policy0
+case "$1" in
+  start|"")
+    [ -w $p/scaling_governor ] && echo performance > $p/scaling_governor
+    sel=$(dmesg 2>/dev/null | grep -o 'pvtm-volt-sel=[0-9]*' | tail -n 1)
+    echo "governor=$(cat $p/scaling_governor 2>/dev/null) cur=$(cat $p/scaling_cur_freq 2>/dev/null) ${sel:-pvtm-volt-sel=?}" | logger -t S99cpufreq
+    ;;
+esac
+exit 0
