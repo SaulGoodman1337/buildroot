@@ -1,0 +1,33 @@
+#!/bin/sh
+# CS317: start hostapd with the generated channel width options
+# (ht_capab/vht_*, from {{CHANNEL_WIDTH_OPTIONS}} in /etc/hostapd.conf.in).
+# If the driver does not bring the AP up with them within 8 s, drop those
+# lines and start again at 20 MHz, so a wider channel can never leave the
+# dongle without Wi-Fi. The result goes to syslog (tag hostapd-start).
+CONF=/var/run/hostapd.conf
+LOG=/var/log/hostapd
+
+ap_up() {
+  i=0
+  while [ $i -lt 8 ]; do
+    hostapd_cli -i wlan0 status 2>/dev/null | grep -q '^state=ENABLED' && return 0
+    sleep 1
+    i=$((i + 1))
+  done
+  return 1
+}
+
+opts=$(grep -E '^(ht_capab|vht_capab|vht_oper_chwidth|vht_oper_centr_freq_seg0_idx)=' $CONF | tr '\n' ' ')
+if hostapd -B -t -f $LOG $CONF && ap_up; then
+  logger -t hostapd-start "AP up with: ${opts:-20 MHz (no width options)}"
+  exit 0
+fi
+
+logger -t hostapd-start "AP did not come up with: $opts -> retry at 20 MHz"
+killall -q hostapd
+sleep 1
+sed -i '/^ht_capab=/d;/^vht_capab=/d;/^vht_oper_chwidth=/d;/^vht_oper_centr_freq_seg0_idx=/d' $CONF
+hostapd -B -t -f $LOG $CONF
+rc=$?
+logger -t hostapd-start "fallback 20 MHz start rc=$rc"
+exit $rc
