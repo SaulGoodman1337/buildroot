@@ -1,0 +1,362 @@
+From e85a904df756939b31a53dcab506454e1844c5c3 Mon Sep 17 00:00:00 2001
+From: SaulGoodman1337 <4953452+SaulGoodman1337@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 10:13:05 +0000
+Subject: [PATCH] hostapd: configurable Wi-Fi channel width
+ (wifi_channel_width)
+
+Without [HT40+]/[HT40-] in ht_capab hostapd runs a 20 MHz channel,
+even with ieee80211ac=1. On a 1x1 chip (e.g. AP6255/BCM43455) that caps
+the PHY rate at 86.7 Mbit/s instead of 433.3 Mbit/s at 80 MHz, so large
+video frames (key frames) spend about four times longer on air.
+
+Boards opt in by putting {{CHANNEL_WIDTH_OPTIONS}} into their
+/etc/hostapd.conf.in. --generate-hostapd replaces it with ht_capab,
+vht_capab, vht_oper_chwidth and vht_oper_centr_freq_seg0_idx for the
+new option wifi_channel_width (0 = auto, 20, 40, 80), band, wifi_version
+and channel. Auto is 80 MHz on 5 GHz with Wi-Fi 5+, 40 MHz with Wi-Fi 4,
+20 MHz on 2.4 GHz. Widths the channel cannot do fall back (channel 165
+= 20 MHz); HT40 sign and 80 MHz center follow the channel.
+
+Tested: unit tests for the width/center/sign logic, cargo check
+--no-default-features, cargo test --lib. Could affect: nothing on boards
+whose template has no placeholder (all boards today); a board that opts
+in needs a driver that accepts the capabilities, otherwise hostapd does
+not start, so start it with a 20 MHz fallback.
+---
+ README.md            |  31 ++++++++
+ src/config.rs        |   7 ++
+ src/hostapd_width.rs | 183 +++++++++++++++++++++++++++++++++++++++++++
+ src/lib.rs           |   1 +
+ src/main.rs          |  15 ++++
+ static/config.json   |   6 ++
+ 6 files changed, 243 insertions(+)
+ create mode 100644 src/hostapd_width.rs
+
+diff --git a/README.md b/README.md
+index 51c931d..66fc885 100644
+--- a/README.md
++++ b/README.md
+@@ -734,6 +734,37 @@ plain_link_topic = "mib2link" # default
+ Leave it off for unmodified head units. Applies after an Android Auto
+ reconnect. In MITM mode the topic is left to the WASM hooks.
+ 
++## Wi-Fi channel width (`wifi_channel_width`)
++
++Without `[HT40+]`/`[HT40-]` in `ht_capab`, hostapd runs a **20 MHz** channel even with
++`ieee80211ac=1`. On a 1x1 Wi-Fi chip that caps the PHY rate at 86.7 Mbit/s (VHT MCS8, short GI);
++at 80 MHz it is 433.3 Mbit/s, so large video frames (key frames) spend about a quarter of the
++time on air.
++
++A board opts in by putting the placeholder `{{CHANNEL_WIDTH_OPTIONS}}` into its
++`/etc/hostapd.conf.in`. `aa-proxy-rs --generate-hostapd` then replaces it with the lines that fit
++`wifi_channel_width`, `band`, `wifi_version` and `channel`, e.g. for channel 36 at 80 MHz:
++
++```
++ht_capab=[HT40+][SHORT-GI-20][SHORT-GI-40]
++vht_capab=[SHORT-GI-80]
++vht_oper_chwidth=1
++vht_oper_centr_freq_seg0_idx=42
++```
++
++```toml
++wifi_channel_width = 0   # 0 = auto (default), 20, 40 or 80
++```
++
++- `0` (auto): 80 MHz on 5 GHz with Wi-Fi 5 or newer, 40 MHz on 5 GHz with Wi-Fi 4, 20 MHz on
++  2.4 GHz. 2.4 GHz never gets wider than 20 MHz.
++- A width the channel cannot do falls back to the next smaller one (channel 165: 20 MHz). The
++  HT40 sign and the 80 MHz center channel follow the configured channel.
++- Boards whose template has no placeholder are not affected.
++- The driver must accept the capabilities; hostapd refuses to start otherwise. Boards that opt in
++  should start hostapd with a fallback to a 20 MHz config.
++- Applies after a reboot (hostapd is configured at boot).
++
+ ## Battery data from a WebSocket topic
+ 
+ `battery` is a reserved input topic. Its payload is a JSON string containing
+diff --git a/src/config.rs b/src/config.rs
+index c6f3929..5e646fd 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -812,6 +812,11 @@ pub struct AppConfig {
+     pub band: String,
+     pub country_code: String,
+     pub channel: u8,
++    /// Wi-Fi channel width [MHz] for board templates that contain the
++    /// `{{CHANNEL_WIDTH_OPTIONS}}` placeholder: 0 = auto (80 on 5 GHz with
++    /// Wi-Fi 5+, 40 on 5 GHz with Wi-Fi 4, 20 on 2.4 GHz), 20, 40 or 80.
++    /// Templates without the placeholder are not affected. Default: 0.
++    pub wifi_channel_width: u16,
+     pub ssid: String,
+     pub wpa_passphrase: String,
+     pub eth_mode: String,
+@@ -1280,6 +1285,7 @@ impl Default for AppConfig {
+             } else {
+                 6
+             },
++            wifi_channel_width: 0,
+             ssid: String::from(IDENTITY_NAME),
+             wpa_passphrase: String::from(IDENTITY_NAME),
+             eth_mode: String::new(),
+@@ -1649,6 +1655,7 @@ impl AppConfig {
+         doc["enable_ssh"] = value(self.enable_ssh);
+         doc["wifi_version"] = value(self.wifi_version as i64);
+         doc["band"] = value(self.band.to_string());
++        doc["wifi_channel_width"] = value(self.wifi_channel_width as i64);
+         doc["country_code"] = value(&self.country_code);
+         doc["channel"] = value(self.channel as i64);
+         doc["ssid"] = value(&self.ssid);
+diff --git a/src/hostapd_width.rs b/src/hostapd_width.rs
+new file mode 100644
+index 0000000..2df5b3a
+--- /dev/null
++++ b/src/hostapd_width.rs
+@@ -0,0 +1,183 @@
++//! Wi-Fi channel width for the generated hostapd config.
++//!
++//! Board templates (`/etc/hostapd.conf.in`) can opt in with the placeholder
++//! `{{CHANNEL_WIDTH_OPTIONS}}`. It expands to the `ht_capab`, `vht_capab`,
++//! `vht_oper_chwidth` and `vht_oper_centr_freq_seg0_idx` lines that match
++//! `wifi_channel_width`, `band`, `wifi_version` and `channel`. Templates
++//! without the placeholder are unchanged, so boards keep their current
++//! behaviour until they opt in.
++//!
++//! Without `[HT40+]`/`[HT40-]` in `ht_capab` hostapd runs a 20 MHz channel,
++//! even with `ieee80211ac=1`. On a 1x1 chip that caps the PHY rate at
++//! 86.7 Mbit/s (VHT MCS8, short GI) instead of 433.3 Mbit/s at 80 MHz, so
++//! large video frames take about four times longer on air.
++
++/// Width actually used and the hostapd lines for it.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct ChannelWidth {
++    /// 20, 40 or 80 (MHz)
++    pub mhz: u16,
++    /// Lines for the hostapd config, newline separated, no trailing newline.
++    pub options: String,
++}
++
++/// 5 GHz channels that are the lower half of a 40 MHz pair use HT40+,
++/// the upper half HT40-. None if the channel has no 40 MHz partner.
++fn ht40_sign_5ghz(channel: u8) -> Option<char> {
++    let base = match channel {
++        36..=64 => 36,
++        100..=144 => 100,
++        149..=161 => 149,
++        _ => return None,
++    };
++    if (channel - base) % 4 != 0 {
++        return None;
++    }
++    Some(if ((channel - base) / 4) % 2 == 0 {
++        '+'
++    } else {
++        '-'
++    })
++}
++
++/// Center channel index (vht_oper_centr_freq_seg0_idx) of the 80 MHz block
++/// that contains `channel`, or None if there is none.
++fn vht80_center_5ghz(channel: u8) -> Option<u8> {
++    let base = match channel {
++        36..=64 => 36,
++        100..=144 => 100,
++        149..=161 => 149,
++        _ => return None,
++    };
++    if (channel - base) % 4 != 0 {
++        return None;
++    }
++    Some(base + ((channel - base) / 16) * 16 + 6)
++}
++
++/// `requested`: 0 = auto (widest the band/mode/channel allows: 80 MHz on
++/// 5 GHz with Wi-Fi 5+, 40 MHz on 5 GHz with Wi-Fi 4, 20 MHz on 2.4 GHz),
++/// 20, 40 or 80. A width the channel or mode cannot do falls back to the
++/// next smaller one. 2.4 GHz always stays at 20 MHz (40 MHz there overlaps
++/// most of the band and is a bad idea next to Bluetooth).
++pub fn channel_width(requested: u16, band: &str, wifi_version: u16, channel: u8) -> ChannelWidth {
++    let five_ghz = band == "5";
++    let ht = wifi_version >= 4;
++    let vht = wifi_version >= 5;
++
++    let max = if !five_ghz || !ht {
++        20
++    } else if vht {
++        80
++    } else {
++        40
++    };
++    let mut mhz = match requested {
++        0 => max,
++        r if r >= 80 => 80,
++        r if r >= 40 => 40,
++        _ => 20,
++    }
++    .min(max);
++
++    let sign = ht40_sign_5ghz(channel);
++    let center = vht80_center_5ghz(channel);
++    if mhz == 80 && center.is_none() {
++        mhz = 40;
++    }
++    if mhz >= 40 && sign.is_none() {
++        mhz = 20;
++    }
++
++    let mut lines: Vec<String> = Vec::new();
++    match mhz {
++        80 | 40 => {
++            lines.push(format!(
++                "ht_capab=[HT40{}][SHORT-GI-20][SHORT-GI-40]",
++                sign.unwrap_or('+')
++            ));
++            if vht {
++                if mhz == 80 {
++                    lines.push("vht_capab=[SHORT-GI-80]".to_string());
++                    lines.push("vht_oper_chwidth=1".to_string());
++                    lines.push(format!(
++                        "vht_oper_centr_freq_seg0_idx={}",
++                        center.unwrap_or(0)
++                    ));
++                } else {
++                    lines.push("vht_oper_chwidth=0".to_string());
++                }
++            }
++        }
++        _ => {
++            if ht {
++                lines.push("ht_capab=[SHORT-GI-20]".to_string());
++            }
++        }
++    }
++
++    ChannelWidth {
++        mhz,
++        options: lines.join("\n"),
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn auto_on_5ghz_wifi5_channel_36_is_80() {
++        let w = channel_width(0, "5", 5, 36);
++        assert_eq!(w.mhz, 80);
++        assert_eq!(
++            w.options,
++            "ht_capab=[HT40+][SHORT-GI-20][SHORT-GI-40]\nvht_capab=[SHORT-GI-80]\nvht_oper_chwidth=1\nvht_oper_centr_freq_seg0_idx=42"
++        );
++    }
++
++    #[test]
++    fn center_and_sign_follow_the_channel() {
++        assert_eq!(vht80_center_5ghz(40), Some(42));
++        assert_eq!(vht80_center_5ghz(48), Some(42));
++        assert_eq!(vht80_center_5ghz(52), Some(58));
++        assert_eq!(vht80_center_5ghz(112), Some(106));
++        assert_eq!(vht80_center_5ghz(149), Some(155));
++        assert_eq!(vht80_center_5ghz(161), Some(155));
++        assert_eq!(vht80_center_5ghz(165), None);
++        assert_eq!(ht40_sign_5ghz(36), Some('+'));
++        assert_eq!(ht40_sign_5ghz(40), Some('-'));
++        assert_eq!(ht40_sign_5ghz(44), Some('+'));
++        assert_eq!(ht40_sign_5ghz(153), Some('-'));
++        assert_eq!(ht40_sign_5ghz(37), None);
++        let w = channel_width(80, "5", 5, 44);
++        assert!(w.options.contains("[HT40+]"));
++        assert!(w.options.ends_with("seg0_idx=42"));
++        let w = channel_width(80, "5", 5, 157);
++        assert!(w.options.contains("[HT40+]"));
++        assert!(w.options.ends_with("seg0_idx=155"));
++    }
++
++    #[test]
++    fn falls_back_where_wider_is_impossible() {
++        // 2.4 GHz never gets wider than 20 MHz
++        let w = channel_width(80, "2.4", 6, 6);
++        assert_eq!(w.mhz, 20);
++        assert_eq!(w.options, "ht_capab=[SHORT-GI-20]");
++        // Wi-Fi 4 on 5 GHz: no VHT, so at most 40 MHz and no vht_* lines
++        let w = channel_width(0, "5", 4, 36);
++        assert_eq!(w.mhz, 40);
++        assert_eq!(w.options, "ht_capab=[HT40+][SHORT-GI-20][SHORT-GI-40]");
++        // channel 165 has no 40/80 MHz block
++        let w = channel_width(80, "5", 5, 165);
++        assert_eq!(w.mhz, 20);
++        // explicit 40 on Wi-Fi 5
++        let w = channel_width(40, "5", 5, 36);
++        assert_eq!(w.mhz, 40);
++        assert!(w.options.ends_with("vht_oper_chwidth=0"));
++        // explicit 20
++        assert_eq!(channel_width(20, "5", 5, 36).mhz, 20);
++        // Wi-Fi 1-3: no HT lines at all
++        assert_eq!(channel_width(0, "2.4", 3, 6).options, "");
++    }
++}
+diff --git a/src/lib.rs b/src/lib.rs
+index 61a9328..44b0496 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -19,6 +19,7 @@ pub mod display;
+ pub mod ev;
+ pub mod ffs_io;
+ pub mod hfp_guard;
++pub mod hostapd_width;
+ pub mod hu_input;
+ pub mod inject_displays;
+ pub mod io_backend;
+diff --git a/src/main.rs b/src/main.rs
+index 5bd47bd..6304336 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1427,6 +1427,20 @@ fn generate_hostapd_conf(config: AppConfig) -> std::io::Result<()> {
+ 
+     let template = fs::read_to_string(HOSTAPD_CONF_IN)?;
+ 
++    // only boards whose template has {{CHANNEL_WIDTH_OPTIONS}} get these lines
++    let width = aa_proxy_rs::hostapd_width::channel_width(
++        config.wifi_channel_width,
++        &config.band,
++        config.wifi_version,
++        config.channel,
++    );
++    if template.contains("{{CHANNEL_WIDTH_OPTIONS}}") {
++        info!(
++            "{} 📶 Wi-Fi channel width: <bold><green>{} MHz</> (wifi_channel_width={})",
++            NAME, width.mhz, config.wifi_channel_width
++        );
++    }
++
+     // Eventually: For 6 GHz, we will need more options like opclass.
+     let rendered = render_template(
+         &template,
+@@ -1440,6 +1454,7 @@ fn generate_hostapd_conf(config: AppConfig) -> std::io::Result<()> {
+             ("CHANNEL", &config.channel.to_string()),
+             ("SSID", &config.ssid),
+             ("WPA_PASSPHRASE", &config.wpa_passphrase),
++            ("CHANNEL_WIDTH_OPTIONS", &width.options),
+         ],
+     );
+ 
+diff --git a/static/config.json b/static/config.json
+index 2beebc5..1845619 100644
+--- a/static/config.json
++++ b/static/config.json
+@@ -30,6 +30,12 @@
+           "description": "Wi-Fi channel number (IEEE 802.11)",
+           "advanced": true
+         },
++        "wifi_channel_width": {
++          "typ": "integer",
++          "description": "Wi-Fi channel width in MHz: `0` = auto (80 MHz on 5 GHz with Wi-Fi 5 or newer, 40 MHz on 5 GHz with Wi-Fi 4, 20 MHz on 2.4 GHz), `20`, `40` or `80`. A width the channel cannot do falls back to the next smaller one (e.g. channel 165 = 20 MHz). Only boards whose hostapd template contains `{{CHANNEL_WIDTH_OPTIONS}}` use it; other boards are not affected. Wider channels shorten the air time of large video frames. Default: 0. Applies after a reboot.",
++          "values": ["0", "20", "40", "80"],
++          "advanced": true
++        },
+         "iface": {
+           "typ": "string",
+           "description": "WLAN / Wi-Fi hotspot interface (for obtaining IP and BSSID)",
+-- 
+2.43.0
+
