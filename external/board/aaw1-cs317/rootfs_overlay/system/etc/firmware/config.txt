@@ -1,0 +1,8 @@
+# bcmdhd (Rockchip 1.579) module config for the CS317's AP6255, read from the
+# nvram directory as config.txt (CONFIG_PATH_AUTO_SELECT is off).
+# Without it dhd_conf_preinit() hard-codes country CN rev 38 for BCM4345,
+# whose built-in CLM (7.14.8, firmware 7.45.100.18) did not allow the 80 MHz
+# channel 36-48 (hostapd fell back to 20 MHz). US rev 0 matches the
+# aa-proxy-rs country_code default (US) and allows 36-48 at 80 MHz without DFS.
+ccode=US
+regrev=0

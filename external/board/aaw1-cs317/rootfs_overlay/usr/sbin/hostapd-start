@@ -34,6 +34,9 @@ try() {
   hostapd -B -t -f $LOG $CONF && ap_up
 }
 
+# driver country (bcmdhd config.txt ccode/regrev; CN/38 = built-in default) into syslog
+dmesg 2>/dev/null | grep -E 'Country code:|set country' | tail -n 2 | while IFS= read -r l; do logger -t hostapd-start "  dhd:$l"; done
+
 opts=$(grep -E '^(ht_capab|vht_capab|vht_oper_chwidth|vht_oper_centr_freq_seg0_idx)=' $CONF | tr '\n' ' ')
 if try; then
   logger -t hostapd-start "AP up with: ${opts:-20 MHz (no width options)}"
