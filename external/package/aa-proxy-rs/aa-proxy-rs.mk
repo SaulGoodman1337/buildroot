@@ -40,7 +40,12 @@ endif
 # Keep the guard on the package itself so the options are not selected
 # for boards that do not build this package.
 ifeq ($(BR2_PACKAGE_AA_PROXY_RS),y)
-ifeq ($(RUSTC_TARGET_NAME),arm-unknown-linux-gnueabihf)
+ifeq ($(findstring aaw1-cs317,$(CONFIG_DIR)),aaw1-cs317)
+# CS317 (MIB2 build): passthrough only (mitm=false, plain_link instead of
+# WASM hooks), so no wasmtime/cranelift and no OpenSSL; MITM would still
+# work with rustls. Smaller binary, less RSS, faster start.
+AA_PROXY_RS_CARGO_BUILD_OPTS += --no-default-features
+else ifeq ($(RUSTC_TARGET_NAME),arm-unknown-linux-gnueabihf)
 # disable wasm-scripting on armv6 (wasmtime doesn't support it)
 AA_PROXY_RS_CARGO_BUILD_OPTS += --no-default-features --features openssl-backend
 else
