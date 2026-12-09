@@ -1,0 +1,37 @@
+#!/bin/sh
+# CS317, Kanal dev only: every 10 s one syslog line per Wi-Fi station
+# (tag wlanstats): signal, tx/rx bitrate, tx retries/failed, rx drops,
+# inactive time. Lines up Wi-Fi trouble (retries, rate drops, a phone that
+# goes inactive) with the "latency:" lines of aa-proxy-rs (latency_stats).
+# Stable images (/etc/cs317-kanal = stabil) do not start it.
+KANAL=$(cat /etc/cs317-kanal 2>/dev/null || echo dev)
+PIDFILE=/var/run/wlanstats.pid
+
+loop() {
+  while :; do
+    iw dev wlan0 station dump 2>/dev/null | awk '
+      /^Station/ { if (l != "") print l; l = "sta=" $2 }
+      /signal:/ && !/avg/ { l = l " sig=" $2 }
+      /tx bitrate:/ { l = l " tx=" $3 "Mbit/s" ($5 != "" ? "(" $5 $6 " " $7 ")" : "") }
+      /rx bitrate:/ { l = l " rx=" $3 "Mbit/s" }
+      /tx retries:/ { l = l " retries=" $3 }
+      /tx failed:/ { l = l " failed=" $3 }
+      /rx drop misc:/ { l = l " rxdrop=" $4 }
+      /inactive time:/ { l = l " inactive=" $3 "ms" }
+      END { if (l != "") print l }' | logger -t wlanstats
+    sleep 10
+  done
+}
+
+case "$1" in
+  start|"")
+    [ "$KANAL" = stabil ] && exit 0
+    loop </dev/null >/dev/null 2>&1 &
+    echo $! > $PIDFILE
+    ;;
+  stop)
+    [ -f $PIDFILE ] && kill "$(cat $PIDFILE)" 2>/dev/null
+    rm -f $PIDFILE
+    ;;
+esac
+exit 0

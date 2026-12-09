@@ -1,0 +1,386 @@
+From ffea661fada1d413b91e34367ad782e083ce9e24 Mon Sep 17 00:00:00 2001
+From: SaulGoodman1337 <4953452+SaulGoodman1337@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 21:56:41 +0000
+Subject: [PATCH] phone_tcp: TCP_INFO in latency_stats, latency spikes,
+ optional quickack
+
+latency_stats gets the phone socket's view and the time of outliers:
+- tcp_rtt: smoothed RTT of the phone TCP socket (TCP_INFO, sampled
+  once per second for the session) and tcp_retrans per interval
+- spikes: up to 8 values >= 50 ms per interval with uptime and wall
+  clock, to line them up with head unit and phone logs (outliers on a
+  MIB2 drive came in clusters 40-60 s apart)
+
+New option phone_tcp_quickack (default false = unchanged): re-arm
+TCP_QUICKACK on the phone socket after every read. Linux acknowledges
+a one-way stream with delayed ACKs; when the phone's congestion window
+is small (start of a large frame after a pause) its sender waits for
+them. Quick ACKs double the ACK frames on Wi-Fi, so it is an option.
+Implemented for the tokio IO backend.
+
+Tested: cargo check --no-default-features, cargo test --lib; not yet on
+hardware.
+Could affect: nothing with the defaults (stats off, quickack off).
+---
+ src/config.rs        |  5 +++
+ src/io_tokio.rs      |  5 ++-
+ src/latency_stats.rs | 94 +++++++++++++++++++++++++++++++++++++++++---
+ src/lib.rs           |  1 +
+ src/phone_tcp.rs     | 84 +++++++++++++++++++++++++++++++++++++++
+ src/proxy.rs         |  7 +++-
+ static/config.json   |  5 +++
+ 7 files changed, 194 insertions(+), 7 deletions(-)
+ create mode 100644 src/phone_tcp.rs
+
+diff --git a/src/config.rs b/src/config.rs
+index 3dcf91a..b0364d5 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -635,6 +635,9 @@ pub struct AppConfig {
+     /// Keep the phone's Wi-Fi out of power save during a session with an ICMP echo every
+     /// `phone_keepawake_ms` (src/phone_keepawake.rs), 0 = off, clamped to 5-1000. Default: 0.
+     pub phone_keepawake_ms: u32,
++    /// Re-arm TCP_QUICKACK on the phone socket after every read (src/phone_tcp.rs).
++    /// Default: false.
++    pub phone_tcp_quickack: bool,
+     pub quick_reconnect: bool,
+     pub bt_poweroff: bool,
+     pub connect: BluetoothAddressList,
+@@ -1204,6 +1207,7 @@ impl Default for AppConfig {
+             usb_gadget_write_pipelined: false,
+             latency_stats: false,
+             phone_keepawake_ms: 0,
++            phone_tcp_quickack: false,
+             quick_reconnect: false,
+             bt_poweroff: false,
+             connect: BluetoothAddressList::default(),
+@@ -1573,6 +1577,7 @@ impl AppConfig {
+         doc["usb_gadget_write_pipelined"] = value(self.usb_gadget_write_pipelined);
+         doc["latency_stats"] = value(self.latency_stats);
+         doc["phone_keepawake_ms"] = value(self.phone_keepawake_ms as i64);
++        doc["phone_tcp_quickack"] = value(self.phone_tcp_quickack);
+         doc["quick_reconnect"] = value(self.quick_reconnect);
+         doc["bt_poweroff"] = value(self.bt_poweroff);
+         doc["connect"] = value(self.connect.to_string());
+diff --git a/src/io_tokio.rs b/src/io_tokio.rs
+index 927e20b..a0b0e1b 100644
+--- a/src/io_tokio.rs
++++ b/src/io_tokio.rs
+@@ -42,7 +42,10 @@ impl IoDevice {
+             }
+             IoDevice::TcpRead(reader) => {
+                 let mut r = reader.lock().await;
+-                r.read(buf).await
++                let n = r.read(buf).await;
++                // phone_tcp_quickack: TCP_QUICKACK is not sticky, re-arm after each read
++                crate::phone_tcp::rearm_quickack(std::os::fd::AsRawFd::as_raw_fd(r.as_ref()));
++                n
+             }
+             IoDevice::UsbWriter(_) => Err(std::io::Error::new(
+                 std::io::ErrorKind::Unsupported,
+diff --git a/src/latency_stats.rs b/src/latency_stats.rs
+index 127e395..b4a8077 100644
+--- a/src/latency_stats.rs
++++ b/src/latency_stats.rs
+@@ -10,7 +10,11 @@
+ //! - `tcp_write`: time one frame takes to be written to the phone (TCP).
+ //! - `phone_rtt`: ICMP echo round trip to the phone (see [`crate::phone_keepawake`]); values
+ //!   near the beacon interval (~100 ms) mean the phone's Wi-Fi was dozing.
++//! - `tcp_rtt`: smoothed RTT of the phone TCP socket, sampled once per second (TCP_INFO, see
++//!   [`crate::phone_tcp`]), plus `tcp_retrans`: retransmitted segments in the interval.
+ //! - `usb_backlog_max`: most frames that were queued for the head unit at one time.
++//! - `spikes`: up to 8 values >= 50 ms per interval with their time, to line them up with
++//!   other logs (time = seconds since aa-proxy-rs started, and wall clock).
+ //!
+ //! Disabled (default) it costs one relaxed atomic load per frame. Printed together with the
+ //! transfer statistics (`stats_interval`) and served as JSON on `GET /latency-stats`.
+@@ -29,10 +33,14 @@ pub enum Kind {
+     UsbWrite = 1,
+     TcpWrite = 2,
+     PhoneRtt = 3,
++    TcpRtt = 4,
+ }
+ 
+-const KINDS: usize = 4;
+-const NAMES: [&str; KINDS] = ["assembly", "usb_write", "tcp_write", "phone_rtt"];
++const KINDS: usize = 5;
++const NAMES: [&str; KINDS] = ["assembly", "usb_write", "tcp_write", "phone_rtt", "tcp_rtt"];
++/// Values at or above this are logged individually with their time.
++const SPIKE_US: u64 = 50_000;
++const MAX_SPIKES: usize = 8;
+ /// Buckets over microseconds: each octave [2^k, 2^(k+1)) is split into four linear quarters,
+ /// 96 buckets reach 2^24 us (~16.8 s). Resolution 12.5-25 %.
+ const BUCKETS: usize = 96;
+@@ -56,7 +64,31 @@ static HISTS: Mutex<[Hist; KINDS]> = Mutex::new([EMPTY; KINDS]);
+ static USB_BACKLOG_MAX: AtomicUsize = AtomicUsize::new(0);
+ static PHONE_PINGS_SENT: AtomicU64 = AtomicU64::new(0);
+ static PHONE_PINGS_LOST: AtomicU64 = AtomicU64::new(0);
++static TCP_RETRANS: AtomicU64 = AtomicU64::new(0);
+ static LAST: Mutex<Option<Value>> = Mutex::new(None);
++static SPIKES: Mutex<Vec<(Kind, u64, f64, String)>> = Mutex::new(Vec::new());
++static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
++
++fn uptime_s() -> f64 {
++    START
++        .get_or_init(std::time::Instant::now)
++        .elapsed()
++        .as_secs_f64()
++}
++
++fn wall_clock() -> String {
++    let now = std::time::SystemTime::now()
++        .duration_since(std::time::UNIX_EPOCH)
++        .unwrap_or_default();
++    let s = now.as_secs() % 86_400;
++    format!(
++        "{:02}:{:02}:{:02}.{:03}Z",
++        s / 3600,
++        (s / 60) % 60,
++        s % 60,
++        now.subsec_millis()
++    )
++}
+ 
+ #[inline]
+ pub fn enabled() -> bool {
+@@ -90,7 +122,21 @@ pub fn record(kind: Kind, d: Duration) {
+     if !enabled() {
+         return;
+     }
+-    record_us(kind, d.as_micros().min(u64::MAX as u128) as u64);
++    let us = d.as_micros().min(u64::MAX as u128) as u64;
++    record_us(kind, us);
++    if us >= SPIKE_US && kind != Kind::TcpRtt {
++        if let Ok(mut sp) = SPIKES.lock() {
++            if sp.len() < MAX_SPIKES {
++                sp.push((kind, us, uptime_s(), wall_clock()));
++            }
++        }
++    }
++}
++
++pub fn tcp_retrans(n: u64) {
++    if enabled() {
++        TCP_RETRANS.fetch_add(n, Ordering::Relaxed);
++    }
+ }
+ 
+ fn record_us(kind: Kind, us: u64) {
+@@ -151,6 +197,11 @@ pub fn report_and_reset() -> Option<String> {
+     let backlog = USB_BACKLOG_MAX.swap(0, Ordering::Relaxed);
+     let sent = PHONE_PINGS_SENT.swap(0, Ordering::Relaxed);
+     let lost = PHONE_PINGS_LOST.swap(0, Ordering::Relaxed);
++    let retrans = TCP_RETRANS.swap(0, Ordering::Relaxed);
++    let spikes: Vec<(Kind, u64, f64, String)> = SPIKES
++        .lock()
++        .map(|mut sp| std::mem::take(&mut *sp))
++        .unwrap_or_default();
+ 
+     let mut obj = serde_json::Map::new();
+     let mut line = String::new();
+@@ -179,15 +230,43 @@ pub fn report_and_reset() -> Option<String> {
+     obj.insert("usb_backlog_max".into(), json!(backlog));
+     obj.insert("phone_pings_sent".into(), json!(sent));
+     obj.insert("phone_pings_lost".into(), json!(lost));
++    obj.insert("tcp_retrans".into(), json!(retrans));
++    obj.insert(
++        "spikes".into(),
++        json!(spikes
++            .iter()
++            .map(|(k, us, up, wall)| json!({"kind": NAMES[*k as usize], "ms": ms(*us), "uptime_s": (up * 10.0).round() / 10.0, "time": wall}))
++            .collect::<Vec<_>>()),
++    );
+     if let Ok(mut l) = LAST.lock() {
+         *l = Some(Value::Object(obj));
+     }
+     if line.is_empty() && sent == 0 {
+         return None;
+     }
++    let mut spike_txt = String::new();
++    for (k, us, up, wall) in &spikes {
++        spike_txt.push_str(&format!(
++            " {}={}ms@{:.1}s/{}",
++            NAMES[*k as usize],
++            ms(*us),
++            up,
++            wall
++        ));
++    }
+     Some(format!(
+-        "latency:{} usb_backlog_max={} pings={}/{} lost",
+-        line, backlog, lost, sent
++        "latency:{} usb_backlog_max={} pings={}/{} lost tcp_retrans={}{}{}",
++        line,
++        backlog,
++        lost,
++        sent,
++        retrans,
++        if spike_txt.is_empty() {
++            ""
++        } else {
++            " | spikes:"
++        },
++        spike_txt
+     ))
+ }
+ 
+@@ -236,13 +315,18 @@ mod tests {
+             record(Kind::UsbWrite, Duration::from_micros(i * 100));
+         }
+         usb_backlog(3);
++        record(Kind::Assembly, Duration::from_millis(63));
++        tcp_retrans(2);
+         let line = report_and_reset().unwrap();
++        assert!(line.contains("spikes: assembly=63ms@"), "{line}");
++        assert!(line.contains("tcp_retrans=2"), "{line}");
+         assert!(line.contains("usb_write n=100"), "{line}");
+         let v = last_json();
+         let p50 = v["last"]["usb_write"]["p50_ms"].as_f64().unwrap();
+         // 5 ms within the bucket resolution
+         assert!((5.0..=6.0).contains(&p50), "{p50}");
+         assert_eq!(v["last"]["usb_backlog_max"], 3);
++        assert_eq!(v["last"]["spikes"][0]["kind"], "assembly");
+         // reset
+         assert!(report_and_reset().is_none());
+         ENABLED.store(false, Ordering::Relaxed);
+diff --git a/src/lib.rs b/src/lib.rs
+index 6cea53b..b06e2bb 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -41,6 +41,7 @@ pub mod overlay_data_api;
+ pub mod overlay_vars;
+ pub mod packet_fragment;
+ pub mod phone_keepawake;
++pub mod phone_tcp;
+ pub mod plain_link;
+ pub mod proxy;
+ #[cfg(feature = "wasm-scripting")]
+diff --git a/src/phone_tcp.rs b/src/phone_tcp.rs
+new file mode 100644
+index 0000000..9b19e5a
+--- /dev/null
++++ b/src/phone_tcp.rs
+@@ -0,0 +1,84 @@
++//! TCP details of the phone connection: kernel TCP_INFO statistics for `latency_stats` and the
++//! optional `phone_tcp_quickack`.
++//!
++//! - TCP_INFO (only with `latency_stats`): once per second the smoothed RTT and the total
++//!   retransmissions of the phone socket are sampled. Retransmissions of the dongle's own segments
++//!   (touch, ACK-bearing AA frames to the phone) and RTT jumps line up Wi-Fi trouble with latency
++//!   spikes in the stats log.
++//! - `phone_tcp_quickack` (default false): Linux acknowledges a one-way stream with delayed ACKs
++//!   (one ACK per two full segments, the last odd segment of a burst only after the delayed-ACK
++//!   timer, at least 40 ms when not in quick-ACK mode). When the phone's congestion window is
++//!   small, e.g. at the start of a key frame after a pause, its sender waits for those ACKs.
++//!   TCP_QUICKACK is not sticky in Linux, so it is re-armed after every read from the phone. It
++//!   doubles the ACK rate, and every ACK is an own Wi-Fi transmission, so it is an option.
++
++use crate::latency_stats;
++use std::os::fd::RawFd;
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::time::Duration;
++use tokio_util::sync::CancellationToken;
++
++/// `phone_tcp_quickack`, set once at startup from the config.
++pub static QUICKACK: AtomicBool = AtomicBool::new(false);
++
++/// Re-arms TCP_QUICKACK on `fd` when `phone_tcp_quickack` is on (one setsockopt per read).
++#[inline]
++pub fn rearm_quickack(fd: RawFd) {
++    if !QUICKACK.load(Ordering::Relaxed) {
++        return;
++    }
++    let one: libc::c_int = 1;
++    // SAFETY: fd belongs to a live socket owned by the caller; pointer/length describe one c_int
++    unsafe {
++        libc::setsockopt(
++            fd,
++            libc::IPPROTO_TCP,
++            libc::TCP_QUICKACK,
++            &one as *const libc::c_int as *const libc::c_void,
++            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
++        );
++    }
++}
++
++/// (smoothed RTT in us, total retransmissions) of a TCP socket.
++fn tcp_info(fd: RawFd) -> Option<(u32, u32)> {
++    // SAFETY: zeroed tcp_info is a valid value (plain integers); getsockopt fills at most len bytes
++    let mut info: libc::tcp_info = unsafe { std::mem::zeroed() };
++    let mut len = std::mem::size_of::<libc::tcp_info>() as libc::socklen_t;
++    let rc = unsafe {
++        libc::getsockopt(
++            fd,
++            libc::IPPROTO_TCP,
++            libc::TCP_INFO,
++            &mut info as *mut libc::tcp_info as *mut libc::c_void,
++            &mut len,
++        )
++    };
++    if rc != 0 {
++        return None;
++    }
++    Some((info.tcpi_rtt, info.tcpi_total_retrans))
++}
++
++/// Samples TCP_INFO of the phone socket every second until `cancel` (end of the session).
++/// The fd stays owned by the session; the task only reads socket options and stops with it.
++pub async fn sample(fd: RawFd, cancel: CancellationToken) {
++    if !latency_stats::enabled() {
++        return;
++    }
++    let mut last_retrans: Option<u32> = None;
++    let mut tick = tokio::time::interval(Duration::from_secs(1));
++    loop {
++        tokio::select! {
++            _ = cancel.cancelled() => break,
++            _ = tick.tick() => {
++                let Some((rtt_us, retrans)) = tcp_info(fd) else { break };
++                latency_stats::record(latency_stats::Kind::TcpRtt, Duration::from_micros(rtt_us as u64));
++                if let Some(prev) = last_retrans {
++                    latency_stats::tcp_retrans(retrans.saturating_sub(prev) as u64);
++                }
++                last_retrans = Some(retrans);
++            }
++        }
++    }
++}
+diff --git a/src/proxy.rs b/src/proxy.rs
+index 46d78f2..a17fddb 100644
+--- a/src/proxy.rs
++++ b/src/proxy.rs
+@@ -502,9 +502,14 @@ macro_rules! impl_tcp_wait_for_connection {
+     // which stops all tcp_bridge tasks spawned for this client.
+     let cancel = CancellationToken::new();
+ 
+-    // phone_keepawake_ms: keep the phone's Wi-Fi out of power save for this session
++    // phone_keepawake_ms: keep the phone's Wi-Fi out of power save for this session;
++    // latency_stats: sample TCP_INFO (RTT, retransmissions) of the phone socket
+     if start_companion_bridges && !addr.ip().is_loopback() {
+         tokio::spawn(crate::phone_keepawake::run(addr.ip(), cancel.clone()));
++        tokio::spawn(crate::phone_tcp::sample(
++            std::os::fd::AsRawFd::as_raw_fd(&stream),
++            cancel.clone(),
++        ));
+     }
+ 
+     // this is creating a reverse tcp bridge for Android.
+diff --git a/static/config.json b/static/config.json
+index 7557c28..bf62d78 100644
+--- a/static/config.json
++++ b/static/config.json
+@@ -380,6 +380,11 @@
+           "description": "Keep the phone's Wi-Fi awake while Android Auto runs: send a small ICMP echo (ping) to the phone every this many milliseconds. Phones doze after a short time without traffic (e.g. while the projected screen does not change); a touch from the car then waits in the access point until the phone wakes for the next beacon, up to ~100 ms or more. `0` = off, otherwise 5-1000 (e.g. 25). Costs a little phone battery (it charges in the car). With latency_stats the round trip times show whether the phone still dozes. Default: 0. Applies after a restart of aa-proxy-rs (reboot).",
+           "advanced": true
+         },
++        "phone_tcp_quickack": {
++          "typ": "boolean",
++          "description": "Acknowledge data from the phone immediately (TCP_QUICKACK, re-armed after every read) instead of with delayed ACKs. Can shorten stalls when the phone's TCP window is small, e.g. at the start of a large video frame after a pause, but doubles the number of ACK frames on Wi-Fi. Test it; tokio IO backend only. Default: false. Applies after a restart of aa-proxy-rs (reboot).",
++          "advanced": true
++        },
+         "protocol_version_override_enabled": {
+           "typ": "boolean",
+           "description": "Override early AA/WPP protocol/PDK version advertised to the phone. Useful for phone-side features gated by newer HU PDK versions. Default: false."
+-- 
+2.43.0
+

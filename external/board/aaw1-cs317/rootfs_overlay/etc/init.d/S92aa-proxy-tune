@@ -13,6 +13,9 @@
 #   phone_keepawake_ms = 25             ICMP echo to the phone every 25 ms, so its
 #                                       Wi-Fi does not doze and touches do not wait
 #                                       for a beacon (patch 0006)
+#   phone_tcp_quickack = true           immediate TCP ACKs to the phone, its sender
+#                                       does not wait for delayed ACKs (patch 0007)
+#   Measuring one change per drive: set the other ones back in the web UI/app.
 #   If Android Auto stalls: usb_gadget_write_pipelined = false (web UI/app).
 #
 # Channel (every boot, /etc/cs317-kanal = dev | stabil, written by the image
@@ -46,8 +49,9 @@ case "$1" in
     if [ ! -f /data/.cs317-tune-v2 ]; then
       set_key usb_gadget_write_pipelined true
       set_key phone_keepawake_ms 25
+      set_key phone_tcp_quickack true
       touch /data/.cs317-tune-v2
-      logger -t cs317-tune "v2: usb_gadget_write_pipelined=$(get_key usb_gadget_write_pipelined) phone_keepawake_ms=$(get_key phone_keepawake_ms)"
+      logger -t cs317-tune "v2: usb_gadget_write_pipelined=$(get_key usb_gadget_write_pipelined) phone_keepawake_ms=$(get_key phone_keepawake_ms) phone_tcp_quickack=$(get_key phone_tcp_quickack)"
     fi
     if [ "$KANAL" = stabil ]; then
       set_key latency_stats false
@@ -56,7 +60,7 @@ case "$1" in
       si=$(get_key stats_interval)
       { [ -z "$si" ] || [ "$si" = 0 ]; } && set_key stats_interval 10
     fi
-    logger -t cs317-tune "kanal=$KANAL latency_stats=$(get_key latency_stats) stats_interval=$(get_key stats_interval) pipelined=$(get_key usb_gadget_write_pipelined) keepawake=$(get_key phone_keepawake_ms) usb_xfer=$(get_key usb_gadget_write_transfer_bytes)"
+    logger -t cs317-tune "kanal=$KANAL latency_stats=$(get_key latency_stats) stats_interval=$(get_key stats_interval) pipelined=$(get_key usb_gadget_write_pipelined) keepawake=$(get_key phone_keepawake_ms) quickack=$(get_key phone_tcp_quickack) usb_xfer=$(get_key usb_gadget_write_transfer_bytes)"
     ;;
 esac
 exit 0
