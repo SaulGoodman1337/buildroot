@@ -1,0 +1,38 @@
+#!/bin/sh
+#
+# Start aa-proxy-rs daemon
+# CS317: nice -10 (start-stop-daemon -N), so the proxy is not delayed behind
+# other user space (web UI, BT) when both cores are busy.
+#
+# For documentation and command line parameters go to:
+# https://github.com/manio/aa-proxy-rs
+
+DAEMON="aa-proxy-rs"
+PIDFILE="/var/run/$DAEMON.pid"
+AA_PROXY_RS_ARGS=""
+
+RETVAL=0
+
+case "$1" in
+	start)
+		printf "Starting $DAEMON: "
+		start-stop-daemon -S -b -q -m -N -10 -p "$PIDFILE" -x "/usr/bin/$DAEMON" -- $AA_PROXY_RS_ARGS
+		RETVAL=$?
+		[ $RETVAL = 0 ] && echo "OK" || echo "FAIL"
+		;;
+	stop)
+		printf "Stopping $DAEMON: "
+		start-stop-daemon -K -q -p "$PIDFILE"
+		RETVAL=$?
+		[ $RETVAL = 0 ] && echo "OK" || echo "FAIL"
+		;;
+	restart)
+		$0 stop
+		$0 start
+		;;
+	*)
+		echo "Usage: $0 {start|stop}"
+		;;
+esac
+
+exit $RETVAL

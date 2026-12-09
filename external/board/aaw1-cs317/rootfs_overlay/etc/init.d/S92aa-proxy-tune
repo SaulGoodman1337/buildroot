@@ -1,0 +1,28 @@
+#!/bin/sh
+# CS317: one-time latency tuning of the aa-proxy-rs config (runs before
+# S93aa-proxy-rs). The config lives in the /etc overlay on /data, so a new
+# image default would never reach an existing config.toml; this sets the
+# value once per tuning version and leaves it alone afterwards, so it can be
+# changed back in the web UI (http://10.0.0.1) and stays that way.
+#
+# v1 (09.12.2026): usb_gadget_write_transfer_bytes = 16384
+#   One 16 KiB AIO transfer per video fragment to the head unit instead of
+#   32 transfers of 512 B (fewer UDC interrupts, no gaps in the bulk stream).
+#   If Android Auto does not start any more, set it back to 0 in the web UI.
+CFG=/etc/aa-proxy-rs/config.toml
+MARK=/data/.cs317-tune-v1
+
+case "$1" in
+  start|"")
+    [ -f "$MARK" ] && exit 0
+    [ -f "$CFG" ] || exit 0
+    if grep -qE '^[[:space:]]*usb_gadget_write_transfer_bytes[[:space:]]*=' "$CFG"; then
+      sed -i -E 's/^([[:space:]]*usb_gadget_write_transfer_bytes[[:space:]]*=[[:space:]]*).*/\116384/' "$CFG"
+    else
+      echo 'usb_gadget_write_transfer_bytes = 16384' >> "$CFG"
+    fi
+    touch "$MARK"
+    logger -t cs317-tune "v1: usb_gadget_write_transfer_bytes=16384 set once ($(grep -E '^[[:space:]]*usb_gadget_write_transfer_bytes' "$CFG" | tr -d ' '))"
+    ;;
+esac
+exit 0
