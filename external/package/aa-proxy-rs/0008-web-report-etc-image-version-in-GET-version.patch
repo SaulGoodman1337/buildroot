@@ -1,0 +1,38 @@
+From de4b02950262deecf09485d5973d5dce01272831 Mon Sep 17 00:00:00 2001
+From: SaulGoodman1337 <4953452+SaulGoodman1337@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 22:39:47 +0000
+Subject: [PATCH] web: report /etc/image-version in GET /version
+
+---
+ src/web.rs | 12 +++++++++++-
+ 1 file changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/src/web.rs b/src/web.rs
+index ec98d4b..4cbdee3 100644
+--- a/src/web.rs
++++ b/src/web.rs
+@@ -2011,10 +2011,20 @@ pub async fn version_handler() -> impl IntoResponse {
+     Json(json!({
+         "version": env!("CARGO_PKG_VERSION"),
+         "board": device_info::board_prefix(),
+-        "model": device_info::get_sbc_model().ok()
++        "model": device_info::get_sbc_model().ok(),
++        "image": image_version()
+     }))
+ }
+ 
++/// Optional image/package identifier written by the image build (first line of
++/// /etc/image-version), so companion apps can compare the installed firmware.
++fn image_version() -> Option<String> {
++    std::fs::read_to_string("/etc/image-version")
++        .ok()
++        .and_then(|s| s.lines().next().map(|l| l.trim().to_string()))
++        .filter(|l| !l.is_empty())
++}
++
+ async fn logo_handler() -> impl IntoResponse {
+     Response::builder()
+         .status(StatusCode::OK)
+-- 
+2.43.0
+
