@@ -1,28 +1,62 @@
 #!/bin/sh
-# CS317: one-time latency tuning of the aa-proxy-rs config (runs before
-# S93aa-proxy-rs). The config lives in the /etc overlay on /data, so a new
-# image default would never reach an existing config.toml; this sets the
-# value once per tuning version and leaves it alone afterwards, so it can be
-# changed back in the web UI (http://10.0.0.1) and stays that way.
+# CS317: latency tuning of the aa-proxy-rs config (runs before S93aa-proxy-rs).
+# The config lives in the /etc overlay on /data, so a new image default would
+# never reach an existing config.toml. Each tuning version is applied ONCE
+# (marker in /data) and left alone afterwards, so every value can be changed
+# back in the web UI (http://10.0.0.1) or the app and stays that way.
 #
 # v1 (09.12.2026): usb_gadget_write_transfer_bytes = 16384
-#   One 16 KiB AIO transfer per video fragment to the head unit instead of
-#   32 transfers of 512 B (fewer UDC interrupts, no gaps in the bulk stream).
-#   If Android Auto does not start any more, set it back to 0 in the web UI.
+#   One 16 KiB AIO transfer per video fragment instead of 32 x 512 B.
+# v2 (09.12.2026, latency package):
+#   usb_gadget_write_pipelined = true   next frame is queued while the previous
+#                                       one is still on the USB bus (patch 0004)
+#   phone_keepawake_ms = 25             ICMP echo to the phone every 25 ms, so its
+#                                       Wi-Fi does not doze and touches do not wait
+#                                       for a beacon (patch 0006)
+#   If Android Auto stalls: usb_gadget_write_pipelined = false (web UI/app).
+#
+# Channel (every boot, /etc/cs317-kanal = dev | stabil, written by the image
+# build): dev turns latency_stats on and stats_interval to 10 s when it was 0,
+# so the syslog has the "latency:" lines; stabil turns latency_stats off
+# (no diagnostics logging in stable images).
 CFG=/etc/aa-proxy-rs/config.toml
-MARK=/data/.cs317-tune-v1
+KANAL=$(cat /etc/cs317-kanal 2>/dev/null || echo dev)
+
+# set_key <key> <value>: replace or append a top-level key
+set_key() {
+  if grep -qE "^[[:space:]]*$1[[:space:]]*=" "$CFG"; then
+    sed -i -E "s/^([[:space:]]*$1[[:space:]]*=[[:space:]]*).*/\\1$2/" "$CFG"
+  else
+    echo "$1 = $2" >> "$CFG"
+  fi
+}
+
+get_key() {
+  grep -E "^[[:space:]]*$1[[:space:]]*=" "$CFG" | head -n 1 | sed -E 's/^[^=]*=[[:space:]]*//'
+}
 
 case "$1" in
   start|"")
-    [ -f "$MARK" ] && exit 0
     [ -f "$CFG" ] || exit 0
-    if grep -qE '^[[:space:]]*usb_gadget_write_transfer_bytes[[:space:]]*=' "$CFG"; then
-      sed -i -E 's/^([[:space:]]*usb_gadget_write_transfer_bytes[[:space:]]*=[[:space:]]*).*/\116384/' "$CFG"
-    else
-      echo 'usb_gadget_write_transfer_bytes = 16384' >> "$CFG"
+    if [ ! -f /data/.cs317-tune-v1 ]; then
+      set_key usb_gadget_write_transfer_bytes 16384
+      touch /data/.cs317-tune-v1
+      logger -t cs317-tune "v1: usb_gadget_write_transfer_bytes=$(get_key usb_gadget_write_transfer_bytes)"
     fi
-    touch "$MARK"
-    logger -t cs317-tune "v1: usb_gadget_write_transfer_bytes=16384 set once ($(grep -E '^[[:space:]]*usb_gadget_write_transfer_bytes' "$CFG" | tr -d ' '))"
+    if [ ! -f /data/.cs317-tune-v2 ]; then
+      set_key usb_gadget_write_pipelined true
+      set_key phone_keepawake_ms 25
+      touch /data/.cs317-tune-v2
+      logger -t cs317-tune "v2: usb_gadget_write_pipelined=$(get_key usb_gadget_write_pipelined) phone_keepawake_ms=$(get_key phone_keepawake_ms)"
+    fi
+    if [ "$KANAL" = stabil ]; then
+      set_key latency_stats false
+    else
+      set_key latency_stats true
+      si=$(get_key stats_interval)
+      { [ -z "$si" ] || [ "$si" = 0 ]; } && set_key stats_interval 10
+    fi
+    logger -t cs317-tune "kanal=$KANAL latency_stats=$(get_key latency_stats) stats_interval=$(get_key stats_interval) pipelined=$(get_key usb_gadget_write_pipelined) keepawake=$(get_key phone_keepawake_ms) usb_xfer=$(get_key usb_gadget_write_transfer_bytes)"
     ;;
 esac
 exit 0

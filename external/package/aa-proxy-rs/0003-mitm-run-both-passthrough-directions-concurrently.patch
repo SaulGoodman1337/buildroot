@@ -1,0 +1,138 @@
+From 0910e6e0866c1fce6ffc9329e04cace51dfa0c31 Mon Sep 17 00:00:00 2001
+From: SaulGoodman1337 <4953452+SaulGoodman1337@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 21:47:34 +0000
+Subject: [PATCH] mitm: run both passthrough directions concurrently
+
+In passthrough mode each proxy task served both directions from one
+select! loop. While a frame was being written to its device (a 16 KiB
+USB write to the head unit including the completion wait, or a TCP
+write to the phone), frames from the reader for the opposite direction
+waited, and while tx.send() was blocked on a full queue to the other
+side, the device write waited. On the head unit side this queued touch
+events behind video frames, by up to one USB frame write (about 0.5 ms
+at 16 KiB, several ms with 512-byte transfers), and during a key frame
+burst behind a full queue.
+
+Run the two directions as two futures joined in the same task
+(try_join!), so a pending write in one direction no longer blocks the
+other. Behavior is otherwise unchanged: same queues, same order within
+a direction, an error in either direction ends the proxy as before.
+
+Tested: cargo check --no-default-features; not yet on hardware.
+Could affect: relative ordering between the two directions (independent
+streams in Android Auto), nothing else.
+The plain_link side channel stays in the device-write future (frames
+are injected between two whole frames, as before); its head unit
+answers are still filtered in the reader direction.
+---
+ src/mitm.rs | 79 +++++++++++++++++++++++++++++++----------------------
+ 1 file changed, 47 insertions(+), 32 deletions(-)
+
+diff --git a/src/mitm.rs b/src/mitm.rs
+index 2b3f5a3..85c1f70 100644
+--- a/src/mitm.rs
++++ b/src/mitm.rs
+@@ -4358,32 +4358,52 @@ pub async fn proxy<D: IoDeviceTrait>(
+             crate::plain_link::global()
+         });
+         let _link_session = link.map(PlainLinkSession::start);
+-        loop {
+-            tokio::select! {
+-            // handling data from opposite device's thread, which needs to be transmitted
+-            Some(mut pkt) = rx.recv() => {
+-                debug!("{} rx.recv", get_name(proxy_type));
+-                maybe_override_raw_control_protocol_version(proxy_type, "passthrough rx -> endpoint", &mut pkt, &cfg);
+-                let _ = pkt_debug(proxy_type, HexdumpLevel::RawOutput, hex_requested, &pkt, &cfg, None).await;
+-                if let Some(l) = link {
+-                    l.on_phone_frame(&pkt);
+-                }
++        // Both directions run concurrently in this task (try_join, not select!): with one
++        // select! loop a frame from the reader waited until the device write in progress had
++        // completed (a 16 KiB USB write to the head unit, or a TCP write to the phone), and the
++        // device write waited while `tx.send()` was blocked on a full queue to the other side.
++        // Touch events from the head unit then queued behind video frames.
++        let cfg_ref = &cfg;
++        let bytes_written_ref = &bytes_written;
++        let to_device = async {
++            loop {
++                tokio::select! {
++                // handling data from opposite device's thread, which needs to be transmitted
++                pkt = rx.recv() => {
++                    let Some(mut pkt) = pkt else { break };
++                    debug!("{} rx.recv", get_name(proxy_type));
++                    maybe_override_raw_control_protocol_version(proxy_type, "passthrough rx -> endpoint", &mut pkt, cfg_ref);
++                    let _ = pkt_debug(proxy_type, HexdumpLevel::RawOutput, hex_requested, &pkt, cfg_ref, None).await;
++                    if let Some(l) = link {
++                        l.on_phone_frame(&pkt);
++                    }
+ 
+-                pkt.transmit(&mut device)
+-                    .await
+-                    .with_context(|| format!("proxy/{}: transmit failed", get_name(proxy_type)))?;
++                    pkt.transmit(&mut device)
++                        .await
++                        .with_context(|| format!("proxy/{}: transmit failed", get_name(proxy_type)))?;
+ 
+-                // Increment byte counters for statistics
+-                // fixme: compute final_len for precise stats
+-                bytes_written.fetch_add(HEADER_LENGTH + pkt.payload.len(), Ordering::Relaxed);
++                    // Increment byte counters for statistics
++                    // fixme: compute final_len for precise stats
++                    bytes_written_ref.fetch_add(HEADER_LENGTH + pkt.payload.len(), Ordering::Relaxed);
+ 
+-                if let Some(l) = link {
+-                    plain_link_inject(proxy_type, l, &mut device, &bytes_written).await?;
++                    if let Some(l) = link {
++                        plain_link_inject(proxy_type, l, &mut device, bytes_written_ref).await?;
++                    }
+                 }
+-            }
+ 
+-            // handling input data from the reader thread
+-            Some(mut pkt) = rxr.recv() => {
++                // the WebSocket side queued something for the head unit
++                _ = plain_link_wait(link) => {
++                    if let Some(l) = link {
++                        plain_link_inject(proxy_type, l, &mut device, bytes_written_ref).await?;
++                    }
++                }
++                }
++            }
++            Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
++        };
++        // handling input data from the reader thread
++        let from_reader = async {
++            while let Some(mut pkt) = rxr.recv().await {
+                 debug!("{} rxr.recv", get_name(proxy_type));
+                 if let Some(l) = link {
+                     if l.on_hu_frame(&pkt) {
+@@ -4391,20 +4411,15 @@ pub async fn proxy<D: IoDeviceTrait>(
+                         continue;
+                     }
+                 }
+-                maybe_override_raw_control_protocol_version(proxy_type, "passthrough endpoint -> tx", &mut pkt, &cfg);
+-                let _ = pkt_debug(proxy_type, HexdumpLevel::RawOutput, hex_requested, &pkt, &cfg, None).await;
++                maybe_override_raw_control_protocol_version(proxy_type, "passthrough endpoint -> tx", &mut pkt, cfg_ref);
++                let _ = pkt_debug(proxy_type, HexdumpLevel::RawOutput, hex_requested, &pkt, cfg_ref, None).await;
+ 
+                 tx.send(pkt).await?;
+             }
+-
+-            // the WebSocket side queued something for the head unit
+-            _ = plain_link_wait(link) => {
+-                if let Some(l) = link {
+-                    plain_link_inject(proxy_type, l, &mut device, &bytes_written).await?;
+-                }
+-            }
+-            }
+-        }
++            Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
++        };
++        tokio::try_join!(to_device, from_reader)?;
++        return Ok(());
+     }
+ 
+     let tls_backend = TlsBackend::from_config(&cfg.tls_backend);
+-- 
+2.43.0
+

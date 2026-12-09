@@ -14,7 +14,11 @@ echo "Running boot script"
 # board/aaw-common/kernel.config.part sets. overlay_init mounts /data, handles
 # factory reset and the pending restore, sets up the /etc and /var overlays and
 # then execs /sbin/init itself.
-setenv bootargs "console=${console} rw root=/dev/mmcblk0p${bootpart} rootfstype=ext4 rootwait systemd.machine_id=${cpuid#}"
+# bcmdhd.dhd_idletime=0 (CS317 latency): the Wi-Fi driver (built in) never
+# idles the SDIO bus. With the default of 1 watchdog tick (10 ms) the bus
+# clock was released between two video frames (16-33 ms apart), so the first
+# packet of every frame and every touch waited for the chip's clock request.
+setenv bootargs "console=${console} rw root=/dev/mmcblk0p${bootpart} rootfstype=ext4 rootwait systemd.machine_id=${cpuid#} bcmdhd.dhd_idletime=0"
 
 load ${devtype} ${devnum}:${bootpart} ${kernel_addr_r} ${prefix}${kernelimg}
 

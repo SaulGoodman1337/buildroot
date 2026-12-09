@@ -1,0 +1,142 @@
+From 7940a7c78ea21e155f99b40f7235bdf11be4f19a Mon Sep 17 00:00:00 2001
+From: SaulGoodman1337 <4953452+SaulGoodman1337@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 21:47:34 +0000
+Subject: [PATCH] ffs_io: optional pipelined USB writes to the head unit
+
+Every frame written to the head unit ended with flush_async(), which
+waits until all of the frame's AIO transfers have completed. Only then
+was the next frame taken from the queue and submitted, so each frame
+cost one completion round trip (UDC interrupt -> AIO eventfd -> task
+wake-up -> next submit) during which the bulk IN endpoint had nothing
+queued. A video key frame of ~100 KiB is about seven AA frames.
+
+New option usb_gadget_write_pipelined (default false = unchanged):
+the frame's transfers are only queued. The AIO queue (16 entries)
+keeps them in order on the endpoint and blocks the sender when it is
+full, so backpressure from a slow head unit still works. The zero
+length packet case keeps its flush before the ZLP. Transfer errors are
+reported by the next send, as send_async() already does.
+
+Tested: cargo check --no-default-features, cargo test --lib; not yet on
+hardware (target: AAWireless CS317, RV1109 DWC3, MIB2 head unit).
+Could affect: UDCs that mishandle several queued transfers; also used
+by the MTP preface in legacy mode. Off by default.
+---
+ src/config.rs      |  5 +++++
+ src/ffs_io.rs      | 16 ++++++++++++++--
+ src/main.rs        |  4 ++++
+ static/config.json |  5 +++++
+ 4 files changed, 28 insertions(+), 2 deletions(-)
+
+diff --git a/src/config.rs b/src/config.rs
+index 5e646fd..e6e294c 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -626,6 +626,9 @@ pub struct AppConfig {
+     /// (512 B) per transfer; larger values (e.g. 16384) need fewer transfers but may not work
+     /// with every USB device controller. Default: 0.
+     pub usb_gadget_write_transfer_bytes: usize,
++    /// Queue USB writes to the head unit without waiting for the previous frame's transfers to
++    /// complete (see `ffs_io::WRITE_PIPELINED`). Default: false (wait per frame, as before).
++    pub usb_gadget_write_pipelined: bool,
+     pub quick_reconnect: bool,
+     pub bt_poweroff: bool,
+     pub connect: BluetoothAddressList,
+@@ -1192,6 +1195,7 @@ impl Default for AppConfig {
+             usb_gadget_accessory_start_wait_secs: 6,
+             usb_gadget_enable_wait_secs: 5,
+             usb_gadget_write_transfer_bytes: 0,
++            usb_gadget_write_pipelined: false,
+             quick_reconnect: false,
+             bt_poweroff: false,
+             connect: BluetoothAddressList::default(),
+@@ -1558,6 +1562,7 @@ impl AppConfig {
+             value(self.usb_gadget_accessory_start_wait_secs as i64);
+         doc["usb_gadget_enable_wait_secs"] = value(self.usb_gadget_enable_wait_secs as i64);
+         doc["usb_gadget_write_transfer_bytes"] = value(self.usb_gadget_write_transfer_bytes as i64);
++        doc["usb_gadget_write_pipelined"] = value(self.usb_gadget_write_pipelined);
+         doc["quick_reconnect"] = value(self.quick_reconnect);
+         doc["bt_poweroff"] = value(self.bt_poweroff);
+         doc["connect"] = value(self.connect.to_string());
+diff --git a/src/ffs_io.rs b/src/ffs_io.rs
+index cba9c33..55841a8 100644
+--- a/src/ffs_io.rs
++++ b/src/ffs_io.rs
+@@ -11,7 +11,7 @@ use bytes::{Bytes, BytesMut};
+ use futures::{Sink, Stream};
+ use std::io::Error;
+ use std::mem::replace;
+-use std::sync::atomic::{AtomicUsize, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+ use tokio_util::io::{CopyToBytes, SinkWriter, StreamReader};
+ use usb_gadget::function::custom::{EndpointReceiver, EndpointSender};
+ 
+@@ -19,6 +19,15 @@ use usb_gadget::function::custom::{EndpointReceiver, EndpointSender};
+ /// writes to the head unit. 0 (default) = one endpoint max packet (512 B) per transfer, as before.
+ pub static WRITE_TRANSFER_BYTES: AtomicUsize = AtomicUsize::new(0);
+ 
++/// `usb_gadget_write_pipelined`, set once at startup from the config. false (default) = every
++/// frame waits until all of its USB transfers have completed before the next frame is taken, as
++/// before. true = the frame's transfers are only queued (the AIO queue keeps them in order and
++/// blocks when it is full), so the next frame is submitted while the previous one is still on the
++/// bus. That removes one completion round trip (UDC interrupt -> AIO eventfd -> task wake-up ->
++/// next submit) per frame from the stream to the head unit. Errors of a transfer are reported by
++/// the next send.
++pub static WRITE_PIPELINED: AtomicBool = AtomicBool::new(false);
++
+ /// Transfer size for writes: [`WRITE_TRANSFER_BYTES`], or one max packet when 0, otherwise at most
+ /// 64 KiB and rounded down to a multiple of the endpoint max packet size. Larger transfers (e.g.
+ /// 16 KiB, as the usb-gadget crate recommends) save one AIO submit and one UDC interrupt per 512 B
+@@ -117,6 +126,7 @@ impl IntoSinkWriter for EndpointSender {
+     ) -> std::io::Result<SinkWriter<impl for<'a> Sink<&'a [u8], Error = Error>>> {
+         let max_packet_size = self.max_packet_size().map_err(std::io::Error::other)?;
+         let xfer = write_transfer_size(max_packet_size);
++        let pipelined = WRITE_PIPELINED.load(Ordering::Relaxed);
+         Ok(SinkWriter::new(CopyToBytes::new(futures::sink::unfold(
+             self,
+             move |mut this, mut bytes: Bytes| async move {
+@@ -137,7 +147,9 @@ impl IntoSinkWriter for EndpointSender {
+                         .map_err(std::io::Error::other)?;
+                 }
+ 
+-                this.flush_async().await.map_err(std::io::Error::other)?;
++                if !pipelined {
++                    this.flush_async().await.map_err(std::io::Error::other)?;
++                }
+ 
+                 Ok::<_, Error>(this)
+             },
+diff --git a/src/main.rs b/src/main.rs
+index 6304336..fd7a563 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1659,6 +1659,10 @@ fn main() -> Result<()> {
+         config.usb_gadget_write_transfer_bytes,
+         std::sync::atomic::Ordering::Relaxed,
+     );
++    aa_proxy_rs::ffs_io::WRITE_PIPELINED.store(
++        config.usb_gadget_write_pipelined,
++        std::sync::atomic::Ordering::Relaxed,
++    );
+     let config = Arc::new(RwLock::new(config));
+     let config_json = Arc::new(RwLock::new(config_json));
+     let config_cloned = config.clone();
+diff --git a/static/config.json b/static/config.json
+index 1845619..3c36209 100644
+--- a/static/config.json
++++ b/static/config.json
+@@ -365,6 +365,11 @@
+           "description": "USB transfer size [bytes] for writes to the head unit (video). 0 = one USB packet (512 B) per transfer. Larger values (e.g. 16384) need fewer transfers and less CPU, but may not work with every USB controller, so test it on your board. Default: 0.",
+           "advanced": true
+         },
++        "usb_gadget_write_pipelined": {
++          "typ": "boolean",
++          "description": "Queue USB writes to the head unit without waiting until the previous video frame has completely left the USB controller. Saves one completion round trip per frame (less latency, no gaps in the USB stream). Transfer errors are reported with the next frame. Test it on your board; if Android Auto stalls, turn it off. Default: false. Applies after a restart of aa-proxy-rs (reboot).",
++          "advanced": true
++        },
+         "protocol_version_override_enabled": {
+           "typ": "boolean",
+           "description": "Override early AA/WPP protocol/PDK version advertised to the phone. Useful for phone-side features gated by newer HU PDK versions. Default: false."
+-- 
+2.43.0
+

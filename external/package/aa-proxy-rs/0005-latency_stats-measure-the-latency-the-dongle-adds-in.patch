@@ -1,0 +1,484 @@
+From 82fab87abf2345cf82783ce87a9815f4148354b2 Mon Sep 17 00:00:00 2001
+From: SaulGoodman1337 <4953452+SaulGoodman1337@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 21:47:34 +0000
+Subject: [PATCH] latency_stats: measure the latency the dongle adds in
+ passthrough
+
+To find where Android Auto latency comes from (phone, Wi-Fi, dongle,
+USB, head unit) the dongle has to report its share. New option
+latency_stats (default false) records, without allocations:
+
+- assembly: time from the first to the last fragment of a fragmented
+  message arriving from the phone (air time, Wi-Fi retries and TCP
+  stalls of e.g. a video key frame)
+- usb_write / tcp_write: duration of one frame write to the head unit
+  and to the phone
+- usb_backlog_max: frames queued for the head unit at one time
+- phone_rtt: filled by the phone keep-awake probe (next commit)
+
+Histograms with quarter-octave buckets give n/avg/p50/p90/p99/max per
+interval. They are printed together with the transfer statistics
+(stats_interval) and served as JSON on GET /latency-stats for apps.
+Disabled it costs one relaxed atomic load per frame.
+
+Tested: cargo check --no-default-features, cargo test --lib (bucket
+and percentile tests); not yet on hardware.
+Could affect: nothing with the default (off).
+---
+ src/config.rs        |   5 +
+ src/latency_stats.rs | 250 +++++++++++++++++++++++++++++++++++++++++++
+ src/lib.rs           |   1 +
+ src/main.rs          |   2 +
+ src/mitm.rs          |  44 +++++++-
+ src/proxy.rs         |   3 +
+ src/web.rs           |   5 +
+ static/config.json   |   5 +
+ 8 files changed, 313 insertions(+), 2 deletions(-)
+ create mode 100644 src/latency_stats.rs
+
+diff --git a/src/config.rs b/src/config.rs
+index e6e294c..de96ac5 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -629,6 +629,9 @@ pub struct AppConfig {
+     /// Queue USB writes to the head unit without waiting for the previous frame's transfers to
+     /// complete (see `ffs_io::WRITE_PIPELINED`). Default: false (wait per frame, as before).
+     pub usb_gadget_write_pipelined: bool,
++    /// Passthrough latency statistics (src/latency_stats.rs), printed with the transfer
++    /// statistics (`stats_interval`) and served on `GET /latency-stats`. Default: false.
++    pub latency_stats: bool,
+     pub quick_reconnect: bool,
+     pub bt_poweroff: bool,
+     pub connect: BluetoothAddressList,
+@@ -1196,6 +1199,7 @@ impl Default for AppConfig {
+             usb_gadget_enable_wait_secs: 5,
+             usb_gadget_write_transfer_bytes: 0,
+             usb_gadget_write_pipelined: false,
++            latency_stats: false,
+             quick_reconnect: false,
+             bt_poweroff: false,
+             connect: BluetoothAddressList::default(),
+@@ -1563,6 +1567,7 @@ impl AppConfig {
+         doc["usb_gadget_enable_wait_secs"] = value(self.usb_gadget_enable_wait_secs as i64);
+         doc["usb_gadget_write_transfer_bytes"] = value(self.usb_gadget_write_transfer_bytes as i64);
+         doc["usb_gadget_write_pipelined"] = value(self.usb_gadget_write_pipelined);
++        doc["latency_stats"] = value(self.latency_stats);
+         doc["quick_reconnect"] = value(self.quick_reconnect);
+         doc["bt_poweroff"] = value(self.bt_poweroff);
+         doc["connect"] = value(self.connect.to_string());
+diff --git a/src/latency_stats.rs b/src/latency_stats.rs
+new file mode 100644
+index 0000000..127e395
+--- /dev/null
++++ b/src/latency_stats.rs
+@@ -0,0 +1,250 @@
++//! Passthrough latency statistics (`latency_stats`).
++//!
++//! Cheap, allocation-free histograms of the time the dongle itself adds to the Android Auto
++//! stream, so a drive log shows where latency comes from:
++//!
++//! - `assembly`: phone side, time from the first to the last fragment of one fragmented AA
++//!   message as it arrives over TCP/Wi-Fi (air time + Wi-Fi retries + TCP stalls of e.g. a
++//!   video key frame). Single-frame messages are not counted.
++//! - `usb_write`: time one frame takes to be written to the head unit (USB).
++//! - `tcp_write`: time one frame takes to be written to the phone (TCP).
++//! - `phone_rtt`: ICMP echo round trip to the phone (see [`crate::phone_keepawake`]); values
++//!   near the beacon interval (~100 ms) mean the phone's Wi-Fi was dozing.
++//! - `usb_backlog_max`: most frames that were queued for the head unit at one time.
++//!
++//! Disabled (default) it costs one relaxed atomic load per frame. Printed together with the
++//! transfer statistics (`stats_interval`) and served as JSON on `GET /latency-stats`.
++
++use serde_json::{json, Value};
++use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
++use std::sync::Mutex;
++use std::time::Duration;
++
++/// `latency_stats`, set once at startup from the config.
++pub static ENABLED: AtomicBool = AtomicBool::new(false);
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Kind {
++    Assembly = 0,
++    UsbWrite = 1,
++    TcpWrite = 2,
++    PhoneRtt = 3,
++}
++
++const KINDS: usize = 4;
++const NAMES: [&str; KINDS] = ["assembly", "usb_write", "tcp_write", "phone_rtt"];
++/// Buckets over microseconds: each octave [2^k, 2^(k+1)) is split into four linear quarters,
++/// 96 buckets reach 2^24 us (~16.8 s). Resolution 12.5-25 %.
++const BUCKETS: usize = 96;
++
++#[derive(Clone, Copy)]
++struct Hist {
++    count: u64,
++    sum_us: u64,
++    max_us: u64,
++    b: [u32; BUCKETS],
++}
++
++const EMPTY: Hist = Hist {
++    count: 0,
++    sum_us: 0,
++    max_us: 0,
++    b: [0; BUCKETS],
++};
++
++static HISTS: Mutex<[Hist; KINDS]> = Mutex::new([EMPTY; KINDS]);
++static USB_BACKLOG_MAX: AtomicUsize = AtomicUsize::new(0);
++static PHONE_PINGS_SENT: AtomicU64 = AtomicU64::new(0);
++static PHONE_PINGS_LOST: AtomicU64 = AtomicU64::new(0);
++static LAST: Mutex<Option<Value>> = Mutex::new(None);
++
++#[inline]
++pub fn enabled() -> bool {
++    ENABLED.load(Ordering::Relaxed)
++}
++
++fn bucket(us: u64) -> usize {
++    if us == 0 {
++        return 0;
++    }
++    // floor(4 * log2(us)) without floats: integer part from the bit length, the quarter from
++    // the two bits below the leading one.
++    let lz = 63 - us.leading_zeros() as u64; // floor(log2)
++    let frac = if lz >= 2 {
++        (us >> (lz - 2)) & 0b11
++    } else {
++        (us << (2 - lz)) & 0b11
++    };
++    ((lz * 4 + frac) as usize).min(BUCKETS - 1)
++}
++
++/// Upper bound in us (inclusive) of bucket `i`, the value a percentile in that bucket is
++/// reported as. Bucket 4*k+f holds values in [2^k*(4+f)/4, 2^k*(5+f)/4).
++fn bucket_upper_us(i: usize) -> u64 {
++    let k = (i / 4) as u32;
++    let f = (i % 4) as u64;
++    ((1u64 << k) * (5 + f)).div_ceil(4)
++}
++
++pub fn record(kind: Kind, d: Duration) {
++    if !enabled() {
++        return;
++    }
++    record_us(kind, d.as_micros().min(u64::MAX as u128) as u64);
++}
++
++fn record_us(kind: Kind, us: u64) {
++    if let Ok(mut h) = HISTS.lock() {
++        let h = &mut h[kind as usize];
++        h.count += 1;
++        h.sum_us = h.sum_us.saturating_add(us);
++        h.max_us = h.max_us.max(us);
++        h.b[bucket(us)] += 1;
++    }
++}
++
++pub fn usb_backlog(len: usize) {
++    if enabled() {
++        USB_BACKLOG_MAX.fetch_max(len, Ordering::Relaxed);
++    }
++}
++
++pub fn phone_ping_sent() {
++    PHONE_PINGS_SENT.fetch_add(1, Ordering::Relaxed);
++}
++
++pub fn phone_ping_lost() {
++    PHONE_PINGS_LOST.fetch_add(1, Ordering::Relaxed);
++}
++
++fn percentile(h: &Hist, p: u64) -> u64 {
++    if h.count == 0 {
++        return 0;
++    }
++    let want = (h.count * p).div_ceil(100).max(1);
++    let mut seen = 0u64;
++    for (i, n) in h.b.iter().enumerate() {
++        seen += *n as u64;
++        if seen >= want {
++            return bucket_upper_us(i).min(h.max_us);
++        }
++    }
++    h.max_us
++}
++
++fn ms(us: u64) -> f64 {
++    (us as f64 / 10.0).round() / 100.0
++}
++
++/// Takes the counters of the last interval, resets them, keeps the result for
++/// `GET /latency-stats` and returns one log line (None when disabled or nothing happened).
++pub fn report_and_reset() -> Option<String> {
++    if !enabled() {
++        return None;
++    }
++    let hists = {
++        let mut g = HISTS.lock().ok()?;
++        let copy = *g;
++        *g = [EMPTY; KINDS];
++        copy
++    };
++    let backlog = USB_BACKLOG_MAX.swap(0, Ordering::Relaxed);
++    let sent = PHONE_PINGS_SENT.swap(0, Ordering::Relaxed);
++    let lost = PHONE_PINGS_LOST.swap(0, Ordering::Relaxed);
++
++    let mut obj = serde_json::Map::new();
++    let mut line = String::new();
++    for (i, h) in hists.iter().enumerate() {
++        let (p50, p90, p99) = (percentile(h, 50), percentile(h, 90), percentile(h, 99));
++        obj.insert(
++            NAMES[i].to_string(),
++            json!({
++                "n": h.count,
++                "avg_ms": if h.count > 0 { ms(h.sum_us / h.count) } else { 0.0 },
++                "p50_ms": ms(p50), "p90_ms": ms(p90), "p99_ms": ms(p99), "max_ms": ms(h.max_us),
++            }),
++        );
++        if h.count > 0 {
++            line.push_str(&format!(
++                " {} n={} p50={} p90={} p99={} max={} ms |",
++                NAMES[i],
++                h.count,
++                ms(p50),
++                ms(p90),
++                ms(p99),
++                ms(h.max_us)
++            ));
++        }
++    }
++    obj.insert("usb_backlog_max".into(), json!(backlog));
++    obj.insert("phone_pings_sent".into(), json!(sent));
++    obj.insert("phone_pings_lost".into(), json!(lost));
++    if let Ok(mut l) = LAST.lock() {
++        *l = Some(Value::Object(obj));
++    }
++    if line.is_empty() && sent == 0 {
++        return None;
++    }
++    Some(format!(
++        "latency:{} usb_backlog_max={} pings={}/{} lost",
++        line, backlog, lost, sent
++    ))
++}
++
++/// Last interval as JSON (`GET /latency-stats`).
++pub fn last_json() -> Value {
++    let enabled = enabled();
++    let last = LAST.lock().ok().and_then(|l| l.clone());
++    json!({ "enabled": enabled, "last": last })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn buckets_are_monotonic_and_bounded() {
++        let mut prev = 0;
++        for us in [
++            0u64,
++            1,
++            2,
++            3,
++            5,
++            8,
++            100,
++            1000,
++            16_700,
++            100_000,
++            5_000_000,
++            u64::MAX,
++        ] {
++            let b = bucket(us);
++            assert!(b >= prev, "{us}");
++            assert!(b < BUCKETS);
++            if us > 0 && b < BUCKETS - 1 {
++                assert!(bucket_upper_us(b) >= us, "{us} -> {b}");
++            }
++            prev = b;
++        }
++    }
++
++    #[test]
++    fn percentiles_and_report() {
++        ENABLED.store(true, Ordering::Relaxed);
++        for i in 1..=100u64 {
++            record(Kind::UsbWrite, Duration::from_micros(i * 100));
++        }
++        usb_backlog(3);
++        let line = report_and_reset().unwrap();
++        assert!(line.contains("usb_write n=100"), "{line}");
++        let v = last_json();
++        let p50 = v["last"]["usb_write"]["p50_ms"].as_f64().unwrap();
++        // 5 ms within the bucket resolution
++        assert!((5.0..=6.0).contains(&p50), "{p50}");
++        assert_eq!(v["last"]["usb_backlog_max"], 3);
++        // reset
++        assert!(report_and_reset().is_none());
++        ENABLED.store(false, Ordering::Relaxed);
++    }
++}
+diff --git a/src/lib.rs b/src/lib.rs
+index 44b0496..63f4a67 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -27,6 +27,7 @@ pub mod io_backend;
+ pub mod io_tokio;
+ #[cfg(feature = "io-uring")]
+ pub mod io_uring;
++pub mod latency_stats;
+ pub mod led;
+ pub mod map_album_art;
+ pub mod map_album_art_h264;
+diff --git a/src/main.rs b/src/main.rs
+index fd7a563..7d3059f 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1663,6 +1663,8 @@ fn main() -> Result<()> {
+         config.usb_gadget_write_pipelined,
+         std::sync::atomic::Ordering::Relaxed,
+     );
++    aa_proxy_rs::latency_stats::ENABLED
++        .store(config.latency_stats, std::sync::atomic::Ordering::Relaxed);
+     let config = Arc::new(RwLock::new(config));
+     let config_json = Arc::new(RwLock::new(config_json));
+     let config_cloned = config.clone();
+diff --git a/src/mitm.rs b/src/mitm.rs
+index 85c1f70..d0160db 100644
+--- a/src/mitm.rs
++++ b/src/mitm.rs
+@@ -4184,6 +4184,8 @@ macro_rules! impl_endpoint_reader {
+         ) -> Result<()> {
+             let mut rbuf: VecDeque<u8> = VecDeque::new();
+             let incremental_read = !hu && is_musl();
++            // latency_stats: arrival of the FIRST fragment per channel (phone side only)
++            let mut first_seen: [Option<std::time::Instant>; 256] = [None; 256];
+             loop {
+                 read_input_data(&mut rbuf, &mut device, incremental_read).await?;
+                 // check if we have complete packet available
+@@ -4219,6 +4221,22 @@ macro_rules! impl_endpoint_reader {
+                             // we now have all header data analyzed/read, so remove
+                             // the header from frame to have payload only left
+                             frame.drain(..header_size);
++                            if !hu && crate::latency_stats::enabled() {
++                                match flags & FRAME_TYPE_MASK {
++                                    FRAME_TYPE_FIRST => {
++                                        first_seen[channel as usize] = Some(std::time::Instant::now());
++                                    }
++                                    FRAME_TYPE_LAST => {
++                                        if let Some(t) = first_seen[channel as usize].take() {
++                                            crate::latency_stats::record(
++                                                crate::latency_stats::Kind::Assembly,
++                                                t.elapsed(),
++                                            );
++                                        }
++                                    }
++                                    _ => {}
++                                }
++                            }
+                             let pkt = Packet {
+                                 channel,
+                                 flags,
+@@ -4378,9 +4396,18 @@ pub async fn proxy<D: IoDeviceTrait>(
+                         l.on_phone_frame(&pkt);
+                     }
+ 
++                    let t0 = crate::latency_stats::enabled().then(std::time::Instant::now);
+                     pkt.transmit(&mut device)
+                         .await
+                         .with_context(|| format!("proxy/{}: transmit failed", get_name(proxy_type)))?;
++                    if let Some(t0) = t0 {
++                        if proxy_type == ProxyType::HeadUnit {
++                            crate::latency_stats::record(crate::latency_stats::Kind::UsbWrite, t0.elapsed());
++                            crate::latency_stats::usb_backlog(rx.len());
++                        } else {
++                            crate::latency_stats::record(crate::latency_stats::Kind::TcpWrite, t0.elapsed());
++                        }
++                    }
+ 
+                     // Increment byte counters for statistics
+                     // fixme: compute final_len for precise stats
+@@ -4411,8 +4438,21 @@ pub async fn proxy<D: IoDeviceTrait>(
+                         continue;
+                     }
+                 }
+-                maybe_override_raw_control_protocol_version(proxy_type, "passthrough endpoint -> tx", &mut pkt, cfg_ref);
+-                let _ = pkt_debug(proxy_type, HexdumpLevel::RawOutput, hex_requested, &pkt, cfg_ref, None).await;
++                maybe_override_raw_control_protocol_version(
++                    proxy_type,
++                    "passthrough endpoint -> tx",
++                    &mut pkt,
++                    cfg_ref,
++                );
++                let _ = pkt_debug(
++                    proxy_type,
++                    HexdumpLevel::RawOutput,
++                    hex_requested,
++                    &pkt,
++                    cfg_ref,
++                    None,
++                )
++                .await;
+ 
+                 tx.send(pkt).await?;
+             }
+diff --git a/src/proxy.rs b/src/proxy.rs
+index 431f006..75f5585 100644
+--- a/src/proxy.rs
++++ b/src/proxy.rs
+@@ -101,6 +101,9 @@ async fn transfer_monitor(
+ 
+         // Stats printing
+         if stats_interval.is_some() && report_time.elapsed() > stats_interval.unwrap() {
++            if let Some(line) = crate::latency_stats::report_and_reset() {
++                info!("{} {}", NAME, line);
++            }
+             // compute USB transfer
+             usb_bytes_out_last = usb_bytes_out - usb_bytes_out_last;
+             let usb_transferred_total = ByteSize::b(usb_bytes_out.try_into().unwrap());
+diff --git a/src/web.rs b/src/web.rs
+index 46d718b..ec98d4b 100644
+--- a/src/web.rs
++++ b/src/web.rs
+@@ -268,6 +268,7 @@ pub fn app(state: Arc<AppState>) -> Router {
+                 .delete(display_injection_display_delete_handler),
+         )
+         .route("/version", get(version_handler))
++        .route("/latency-stats", get(latency_stats_handler))
+         .route("/ws", get(ws_handler))
+         .route("/ws/location", get(ws_location_handler))
+         .route("/raw-topic-data", post(raw_topic_data_handler))
+@@ -2002,6 +2003,10 @@ async fn service_discovery_response_handler(
+     }
+ }
+ 
++pub async fn latency_stats_handler() -> impl IntoResponse {
++    Json(crate::latency_stats::last_json())
++}
++
+ pub async fn version_handler() -> impl IntoResponse {
+     Json(json!({
+         "version": env!("CARGO_PKG_VERSION"),
+diff --git a/static/config.json b/static/config.json
+index 3c36209..d1f621f 100644
+--- a/static/config.json
++++ b/static/config.json
+@@ -370,6 +370,11 @@
+           "description": "Queue USB writes to the head unit without waiting until the previous video frame has completely left the USB controller. Saves one completion round trip per frame (less latency, no gaps in the USB stream). Transfer errors are reported with the next frame. Test it on your board; if Android Auto stalls, turn it off. Default: false. Applies after a restart of aa-proxy-rs (reboot).",
+           "advanced": true
+         },
++        "latency_stats": {
++          "typ": "boolean",
++          "description": "Measure the time the dongle adds in passthrough mode: arrival spread of fragmented messages from the phone (Wi-Fi), duration of USB writes to the head unit and TCP writes to the phone, USB queue backlog and, with phone_keepawake_ms, the round trip to the phone. Printed together with the transfer statistics (needs stats_interval > 0) and available as JSON on /latency-stats. Default: false. Applies after a restart of aa-proxy-rs (reboot).",
++          "advanced": true
++        },
+         "protocol_version_override_enabled": {
+           "typ": "boolean",
+           "description": "Override early AA/WPP protocol/PDK version advertised to the phone. Useful for phone-side features gated by newer HU PDK versions. Default: false."
+-- 
+2.43.0
+

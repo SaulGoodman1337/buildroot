@@ -1,0 +1,408 @@
+From 8396d9e5061ea1080b9f801aa3703e6eea00ef67 Mon Sep 17 00:00:00 2001
+From: SaulGoodman1337 <4953452+SaulGoodman1337@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 21:47:34 +0000
+Subject: [PATCH] phone_keepawake: keep the phone's Wi-Fi out of power save
+
+Phones run their Wi-Fi in power save: after a short time without
+traffic they doze and only wake for beacons (every ~102 ms, or every
+n-th DTIM with the screen off). While the projected screen does not
+change the phone sends no video and dozes; the next touch event from
+the car is then buffered in the access point until the phone wakes.
+Measured on a VW MIB2 head unit behind an AAWireless CS317: first
+changed frame after a touch on a quiet stream median 75 ms, p90 133 ms,
+max 136 ms, while the head unit's own share was 2-4 ms. A spread of
+about one beacon interval is what power save produces.
+
+New option phone_keepawake_ms (default 0 = off, clamped to 5-1000):
+during a session aa-proxy-rs sends a 28-byte ICMP echo request to the
+connected phone every phone_keepawake_ms on a raw socket (SO_PRIORITY 5
+like the AA socket). Power save stays awake while frames are exchanged
+within its inactivity timeout. The echo replies give the round trip
+time, recorded as phone_rtt in latency_stats; values around the beacon
+interval mean the phone still dozes. The probe stops with the session
+(cancel token of the reverse bridges) and never ends the session on
+errors.
+
+Tested: cargo check --no-default-features, cargo test --lib (checksum,
+reply parsing, clamping); not yet on hardware.
+Could affect: phone battery while AA runs; needs CAP_NET_RAW (root).
+Off by default.
+---
+ src/config.rs          |   5 +
+ src/lib.rs             |   1 +
+ src/phone_keepawake.rs | 287 +++++++++++++++++++++++++++++++++++++++++
+ src/proxy.rs           |   5 +
+ static/config.json     |   5 +
+ 5 files changed, 303 insertions(+)
+ create mode 100644 src/phone_keepawake.rs
+
+diff --git a/src/config.rs b/src/config.rs
+index de96ac5..3dcf91a 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -632,6 +632,9 @@ pub struct AppConfig {
+     /// Passthrough latency statistics (src/latency_stats.rs), printed with the transfer
+     /// statistics (`stats_interval`) and served on `GET /latency-stats`. Default: false.
+     pub latency_stats: bool,
++    /// Keep the phone's Wi-Fi out of power save during a session with an ICMP echo every
++    /// `phone_keepawake_ms` (src/phone_keepawake.rs), 0 = off, clamped to 5-1000. Default: 0.
++    pub phone_keepawake_ms: u32,
+     pub quick_reconnect: bool,
+     pub bt_poweroff: bool,
+     pub connect: BluetoothAddressList,
+@@ -1200,6 +1203,7 @@ impl Default for AppConfig {
+             usb_gadget_write_transfer_bytes: 0,
+             usb_gadget_write_pipelined: false,
+             latency_stats: false,
++            phone_keepawake_ms: 0,
+             quick_reconnect: false,
+             bt_poweroff: false,
+             connect: BluetoothAddressList::default(),
+@@ -1568,6 +1572,7 @@ impl AppConfig {
+         doc["usb_gadget_write_transfer_bytes"] = value(self.usb_gadget_write_transfer_bytes as i64);
+         doc["usb_gadget_write_pipelined"] = value(self.usb_gadget_write_pipelined);
+         doc["latency_stats"] = value(self.latency_stats);
++        doc["phone_keepawake_ms"] = value(self.phone_keepawake_ms as i64);
+         doc["quick_reconnect"] = value(self.quick_reconnect);
+         doc["bt_poweroff"] = value(self.bt_poweroff);
+         doc["connect"] = value(self.connect.to_string());
+diff --git a/src/lib.rs b/src/lib.rs
+index 63f4a67..6cea53b 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -40,6 +40,7 @@ pub mod overlay;
+ pub mod overlay_data_api;
+ pub mod overlay_vars;
+ pub mod packet_fragment;
++pub mod phone_keepawake;
+ pub mod plain_link;
+ pub mod proxy;
+ #[cfg(feature = "wasm-scripting")]
+diff --git a/src/phone_keepawake.rs b/src/phone_keepawake.rs
+new file mode 100644
+index 0000000..51dab45
+--- /dev/null
++++ b/src/phone_keepawake.rs
+@@ -0,0 +1,287 @@
++//! Keep the phone's Wi-Fi awake during an Android Auto session (`phone_keepawake_ms`).
++//!
++//! Phones run their Wi-Fi in power save: after a short time without traffic they doze and only
++//! wake up for beacons (every ~102 ms, or every n-th DTIM with the screen off). While the
++//! projected screen does not change, the phone sends no video, dozes, and the next touch event
++//! from the car is buffered in the access point until the phone wakes for a beacon. That adds
++//! 0..100+ ms to the touch response after a quiet moment (measured on a MIB2 head unit: first
++//! changed frame after a touch on a quiet stream median 75 ms, max 136 ms, versus a few ms
++//! radio-side processing).
++//!
++//! With `phone_keepawake_ms` > 0, aa-proxy-rs sends a small ICMP echo request to the connected
++//! phone every `phone_keepawake_ms` while the session runs. Power-save implementations stay
++//! awake as long as frames are exchanged within their inactivity timeout, so the touch event no
++//! longer waits for a beacon. The echo replies give the round trip time, which is recorded in
++//! [`crate::latency_stats`] (`phone_rtt`): values around 100 ms show that the phone still dozes.
++//!
++//! Cost: one 28-byte frame each way per interval (40 Hz at 25 ms: well below 0.1 % air time at
++//! 5 GHz) and a phone that stays awake while Android Auto runs (it is charging in the car).
++//! Needs CAP_NET_RAW (aa-proxy-rs runs as root). Default 0 = off, no behavior change.
++
++use crate::latency_stats;
++use simplelog::*;
++use std::net::{IpAddr, Ipv4Addr};
++use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
++use std::sync::atomic::{AtomicU32, Ordering};
++use std::time::{Duration, Instant};
++use tokio::io::unix::AsyncFd;
++use tokio_util::sync::CancellationToken;
++
++const NAME: &str = "<i><bright-black> keepawake: </>";
++
++/// `phone_keepawake_ms`, set once at startup from the config (0 = off).
++pub static INTERVAL_MS: AtomicU32 = AtomicU32::new(0);
++
++/// Clamp to a sane range: below 5 ms is pointless traffic, above 1000 ms no longer keeps a
++/// phone awake. 0 stays 0 (off).
++pub fn interval(ms: u32) -> Option<Duration> {
++    match ms {
++        0 => None,
++        ms => Some(Duration::from_millis(ms.clamp(5, 1000) as u64)),
++    }
++}
++
++const SLOTS: usize = 64;
++
++fn checksum(data: &[u8]) -> u16 {
++    let mut sum: u32 = 0;
++    for chunk in data.chunks(2) {
++        let word = if chunk.len() == 2 {
++            u16::from_be_bytes([chunk[0], chunk[1]]) as u32
++        } else {
++            (chunk[0] as u32) << 8
++        };
++        sum = sum.wrapping_add(word);
++    }
++    while sum >> 16 != 0 {
++        sum = (sum & 0xffff) + (sum >> 16);
++    }
++    !(sum as u16)
++}
++
++/// ICMP echo request: type 8, code 0, checksum, identifier, sequence, 20 bytes payload.
++pub fn echo_request(id: u16, seq: u16) -> [u8; 28] {
++    let mut p = [0u8; 28];
++    p[0] = 8;
++    p[4..6].copy_from_slice(&id.to_be_bytes());
++    p[6..8].copy_from_slice(&seq.to_be_bytes());
++    p[8..28].copy_from_slice(b"aa-proxy-rs keepawak");
++    let c = checksum(&p);
++    p[2..4].copy_from_slice(&c.to_be_bytes());
++    p
++}
++
++/// Parses a packet from a raw ICMP socket (IPv4 header + ICMP). Returns the sequence number of
++/// an echo reply with our identifier from `from`.
++pub fn parse_echo_reply(buf: &[u8], id: u16, from: Ipv4Addr) -> Option<u16> {
++    if buf.len() < 20 || buf[0] >> 4 != 4 {
++        return None;
++    }
++    let ihl = ((buf[0] & 0x0f) as usize) * 4;
++    if buf.len() < ihl + 8 || Ipv4Addr::new(buf[12], buf[13], buf[14], buf[15]) != from {
++        return None;
++    }
++    let icmp = &buf[ihl..];
++    if icmp[0] != 0 || icmp[1] != 0 || u16::from_be_bytes([icmp[4], icmp[5]]) != id {
++        return None;
++    }
++    Some(u16::from_be_bytes([icmp[6], icmp[7]]))
++}
++
++fn raw_icmp_socket() -> std::io::Result<OwnedFd> {
++    // SAFETY: plain socket(2) call, the returned fd is owned by OwnedFd below
++    let fd = unsafe {
++        libc::socket(
++            libc::AF_INET,
++            libc::SOCK_RAW | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
++            libc::IPPROTO_ICMP,
++        )
++    };
++    if fd < 0 {
++        return Err(std::io::Error::last_os_error());
++    }
++    // SAFETY: fd is a fresh, valid descriptor
++    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
++    // same WMM class as the AA socket (AC_VI), so the probe wakes the phone like the stream does
++    let prio: libc::c_int = 5;
++    // SAFETY: valid fd, pointer/length describe one c_int
++    unsafe {
++        libc::setsockopt(
++            fd.as_raw_fd(),
++            libc::SOL_SOCKET,
++            libc::SO_PRIORITY,
++            &prio as *const libc::c_int as *const libc::c_void,
++            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
++        );
++    }
++    Ok(fd)
++}
++
++fn send_to(fd: &OwnedFd, pkt: &[u8], to: Ipv4Addr) -> std::io::Result<()> {
++    let addr = libc::sockaddr_in {
++        sin_family: libc::AF_INET as libc::sa_family_t,
++        sin_port: 0,
++        sin_addr: libc::in_addr {
++            s_addr: u32::from_ne_bytes(to.octets()),
++        },
++        sin_zero: [0; 8],
++    };
++    // SAFETY: valid fd, buffer and sockaddr_in with matching length
++    let rc = unsafe {
++        libc::sendto(
++            fd.as_raw_fd(),
++            pkt.as_ptr() as *const libc::c_void,
++            pkt.len(),
++            0,
++            &addr as *const libc::sockaddr_in as *const libc::sockaddr,
++            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
++        )
++    };
++    if rc < 0 {
++        return Err(std::io::Error::last_os_error());
++    }
++    Ok(())
++}
++
++fn recv(fd: &OwnedFd, buf: &mut [u8]) -> std::io::Result<usize> {
++    // SAFETY: valid fd and writable buffer of buf.len() bytes
++    let rc = unsafe {
++        libc::recv(
++            fd.as_raw_fd(),
++            buf.as_mut_ptr() as *mut libc::c_void,
++            buf.len(),
++            0,
++        )
++    };
++    if rc < 0 {
++        return Err(std::io::Error::last_os_error());
++    }
++    Ok(rc as usize)
++}
++
++/// Runs until `cancel` (end of the session). Errors only end the probe, never the session.
++pub async fn run(phone: IpAddr, cancel: CancellationToken) {
++    let Some(every) = interval(INTERVAL_MS.load(Ordering::Relaxed)) else {
++        return;
++    };
++    let IpAddr::V4(phone) = phone else {
++        return;
++    };
++    if phone.is_loopback() {
++        return;
++    }
++    let fd = match raw_icmp_socket().and_then(AsyncFd::new) {
++        Ok(fd) => fd,
++        Err(e) => {
++            warn!("{} cannot open ICMP socket: {}", NAME, e);
++            return;
++        }
++    };
++    info!(
++        "{} keeping the phone {} awake: ICMP echo every {} ms",
++        NAME,
++        phone,
++        every.as_millis()
++    );
++    let id: u16 = (std::process::id() as u16) ^ 0x4141;
++    let mut sent_at: [Option<Instant>; SLOTS] = [None; SLOTS];
++    let mut seq: u16 = 0;
++    let mut tick = tokio::time::interval(every);
++    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
++    let mut buf = [0u8; 256];
++    loop {
++        tokio::select! {
++            _ = cancel.cancelled() => break,
++            _ = tick.tick() => {
++                seq = seq.wrapping_add(1);
++                let slot = seq as usize % SLOTS;
++                if sent_at[slot].is_some() {
++                    latency_stats::phone_ping_lost();
++                }
++                match send_to(fd.get_ref(), &echo_request(id, seq), phone) {
++                    Ok(()) => {
++                        sent_at[slot] = Some(Instant::now());
++                        latency_stats::phone_ping_sent();
++                    }
++                    Err(e) => {
++                        sent_at[slot] = None;
++                        debug!("{} sendto {}: {}", NAME, phone, e);
++                    }
++                }
++            }
++            ready = fd.readable() => {
++                let mut guard = match ready {
++                    Ok(g) => g,
++                    Err(e) => {
++                        warn!("{} ICMP socket: {}", NAME, e);
++                        break;
++                    }
++                };
++                loop {
++                    match recv(fd.get_ref(), &mut buf) {
++                        Ok(n) => {
++                            if let Some(rseq) = parse_echo_reply(&buf[..n], id, phone) {
++                                let slot = rseq as usize % SLOTS;
++                                if let Some(t) = sent_at[slot].take() {
++                                    latency_stats::record(latency_stats::Kind::PhoneRtt, t.elapsed());
++                                }
++                            }
++                        }
++                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
++                            guard.clear_ready();
++                            break;
++                        }
++                        Err(e) => {
++                            debug!("{} recv: {}", NAME, e);
++                            guard.clear_ready();
++                            break;
++                        }
++                    }
++                }
++            }
++        }
++    }
++    debug!("{} stopped for {}", NAME, phone);
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn interval_is_clamped() {
++        assert_eq!(interval(0), None);
++        assert_eq!(interval(1), Some(Duration::from_millis(5)));
++        assert_eq!(interval(25), Some(Duration::from_millis(25)));
++        assert_eq!(interval(60_000), Some(Duration::from_millis(1000)));
++    }
++
++    #[test]
++    fn echo_request_checksum_verifies() {
++        let p = echo_request(0x1234, 7);
++        // the checksum over a packet including its checksum is 0
++        assert_eq!(checksum(&p), 0);
++        assert_eq!(p[0], 8);
++        assert_eq!(&p[4..8], &[0x12, 0x34, 0, 7]);
++    }
++
++    #[test]
++    fn parses_matching_echo_reply_only() {
++        let from = Ipv4Addr::new(10, 0, 0, 23);
++        let mut pkt = vec![
++            0x45u8, 0, 0, 48, 0, 0, 0, 0, 64, 1, 0, 0, 10, 0, 0, 23, 10, 0, 0, 1,
++        ];
++        let mut icmp = echo_request(0x1234, 9).to_vec();
++        icmp[0] = 0; // echo reply
++        pkt.extend_from_slice(&icmp);
++        assert_eq!(parse_echo_reply(&pkt, 0x1234, from), Some(9));
++        assert_eq!(parse_echo_reply(&pkt, 0x9999, from), None);
++        assert_eq!(
++            parse_echo_reply(&pkt, 0x1234, Ipv4Addr::new(10, 0, 0, 2)),
++            None
++        );
++        let mut req = pkt.clone();
++        req[20] = 8; // our own request seen on the raw socket
++        assert_eq!(parse_echo_reply(&req, 0x1234, from), None);
++    }
++}
+diff --git a/src/proxy.rs b/src/proxy.rs
+index 75f5585..46d78f2 100644
+--- a/src/proxy.rs
++++ b/src/proxy.rs
+@@ -502,6 +502,11 @@ macro_rules! impl_tcp_wait_for_connection {
+     // which stops all tcp_bridge tasks spawned for this client.
+     let cancel = CancellationToken::new();
+ 
++    // phone_keepawake_ms: keep the phone's Wi-Fi out of power save for this session
++    if start_companion_bridges && !addr.ip().is_loopback() {
++        tokio::spawn(crate::phone_keepawake::run(addr.ip(), cancel.clone()));
++    }
++
+     // this is creating a reverse tcp bridge for Android.
+     // Direct connection to the device side is not allowed. It is only meaningful
+     // for MD/phone connections; DHU emulator clients must not start these bridges.
+diff --git a/static/config.json b/static/config.json
+index d1f621f..7557c28 100644
+--- a/static/config.json
++++ b/static/config.json
+@@ -375,6 +375,11 @@
+           "description": "Measure the time the dongle adds in passthrough mode: arrival spread of fragmented messages from the phone (Wi-Fi), duration of USB writes to the head unit and TCP writes to the phone, USB queue backlog and, with phone_keepawake_ms, the round trip to the phone. Printed together with the transfer statistics (needs stats_interval > 0) and available as JSON on /latency-stats. Default: false. Applies after a restart of aa-proxy-rs (reboot).",
+           "advanced": true
+         },
++        "phone_keepawake_ms": {
++          "typ": "integer",
++          "description": "Keep the phone's Wi-Fi awake while Android Auto runs: send a small ICMP echo (ping) to the phone every this many milliseconds. Phones doze after a short time without traffic (e.g. while the projected screen does not change); a touch from the car then waits in the access point until the phone wakes for the next beacon, up to ~100 ms or more. `0` = off, otherwise 5-1000 (e.g. 25). Costs a little phone battery (it charges in the car). With latency_stats the round trip times show whether the phone still dozes. Default: 0. Applies after a restart of aa-proxy-rs (reboot).",
++          "advanced": true
++        },
+         "protocol_version_override_enabled": {
+           "typ": "boolean",
+           "description": "Override early AA/WPP protocol/PDK version advertised to the phone. Useful for phone-side features gated by newer HU PDK versions. Default: false."
+-- 
+2.43.0
+

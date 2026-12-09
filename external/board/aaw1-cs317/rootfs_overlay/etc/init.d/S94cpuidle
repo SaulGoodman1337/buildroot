@@ -1,0 +1,24 @@
+#!/bin/sh
+# CS317: keep the CPU out of the deep idle state while the dongle runs.
+# rv1126.dtsi offers one idle state besides WFI: cpu-sleep (PSCI power-down,
+# entry 120 us + exit 250 us, local-timer-stop, min residency 900 us). Between
+# two video frames (16-33 ms) the menu governor picks it, so the first Wi-Fi
+# (SDIO OOB) or USB interrupt of every frame and every touch pays the exit
+# latency plus cold caches. With state1 disabled the cores idle in WFI only.
+# Switch: CPUIDLE_DEEP in /etc/default/cs317-tune (0 = disabled, default).
+CPUIDLE_DEEP=0
+[ -r /etc/default/cs317-tune ] && . /etc/default/cs317-tune
+case "$1" in
+  start|"")
+    v=1; [ "$CPUIDLE_DEEP" = 1 ] && v=0
+    n=0
+    for d in /sys/devices/system/cpu/cpu*/cpuidle/state[1-9]; do
+      [ -w "$d/disable" ] || continue
+      echo $v > "$d/disable" && n=$((n + 1))
+    done
+    names=$(cat /sys/devices/system/cpu/cpu0/cpuidle/state*/name 2>/dev/null | tr '\n' ' ')
+    dhd=$(grep -o "bcmdhd.dhd_idletime=[0-9]*" /proc/cmdline)
+    logger -t cs317-cpuidle "deep idle $( [ $v = 1 ] && echo disabled || echo allowed ) on $n state(s); states: ${names:-none}; ${dhd:-bcmdhd.dhd_idletime default}"
+    ;;
+esac
+exit 0

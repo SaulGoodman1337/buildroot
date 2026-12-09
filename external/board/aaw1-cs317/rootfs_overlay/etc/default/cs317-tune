@@ -1,0 +1,8 @@
+# CS317 latency switches (read at boot). This file lives in the /etc overlay
+# on /data: edit it per SSH (vi /etc/default/cs317-tune) and reboot.
+#
+# CPUIDLE_DEEP=0: the CPU idle state "cpu-sleep" (PSCI power-down, exit
+# latency 250 us, local timer stops) is disabled, the cores only go to WFI.
+# Every Wi-Fi/USB interrupt after a pause between video frames saves the
+# wake-up. 1 = allow it again (a little less power and heat).
+CPUIDLE_DEEP=0
