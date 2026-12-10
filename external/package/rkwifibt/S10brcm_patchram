@@ -26,9 +26,11 @@ case "$1" in
 		#
 		# The Wi-Fi driver loads at boot, but has to finish its SDIO probe
 		# before these appear.
-		for _ in $(seq 1 15); do
+		# Polled every 100 ms (was 1 s, which cost up to 1 s on every boot
+		# twice: here and for wlan0 below), still 15 s at most.
+		for _ in $(seq 1 150); do
 			[ -r /sys/bcm-dhd/chip ] && break
-			sleep 1
+			usleep 100000 2>/dev/null || sleep 1
 		done
 
 		CHIP="$(cat /sys/bcm-dhd/chip 2>/dev/null)"
@@ -45,9 +47,9 @@ case "$1" in
 		BT_FIRMWARE="$BT_FIRMWARE_DIR/$CHIP_NAME.hcd"
 
 		# Ensure Wi-Fi interface has finished async firmware load before S40network runs
-		for _ in $(seq 1 15); do
+		for _ in $(seq 1 150); do
 			[ -d /sys/class/net/wlan0 ] && break
-			sleep 1
+			usleep 100000 2>/dev/null || sleep 1
 		done
 		/usr/sbin/rfkill unblock wlan 2>/dev/null || true
 

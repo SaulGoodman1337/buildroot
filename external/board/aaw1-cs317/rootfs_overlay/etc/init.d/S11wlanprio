@@ -1,0 +1,40 @@
+#!/bin/sh
+# CS317: real-time priority for the Wi-Fi driver threads ("RT without an RT
+# kernel", 10.12.2026).
+# The kernel is PREEMPT (low-latency), not PREEMPT_RT. What PREEMPT_RT would
+# add for this dongle is mainly that interrupt work runs in threads that can
+# be prioritised above user space. The bcmdhd driver already does its work in
+# kernel threads: dhd_dpc (SDIO bus/rx-tx processing after the OOB interrupt),
+# dhd_rxf (hands received frames to the network stack) and the watchdog
+# thread. Giving them SCHED_FIFO means a video frame or touch from the phone
+# is moved off the SDIO bus at once, even while aa-proxy-rs, bluetoothd,
+# hostapd or the web UI keep both cores busy. RT throttling
+# (sched_rt_runtime_us, 95 %) still leaves CPU time for everything else.
+# Threads that already run SCHED_FIFO/RR (driver built with a priority) are
+# left alone. Before/after goes to syslog (tag cs317-wlanprio).
+# Switch: WLAN_RTPRIO in /etc/default/cs317-tune (0 = off, default = 50).
+WLAN_RTPRIO=50
+[ -r /etc/default/cs317-tune ] && . /etc/default/cs317-tune
+case "$1" in
+  start|"")
+    [ "${WLAN_RTPRIO:-0}" -gt 0 ] 2>/dev/null || { logger -t cs317-wlanprio "aus (WLAN_RTPRIO=$WLAN_RTPRIO)"; exit 0; }
+    command -v chrt >/dev/null 2>&1 || { logger -t cs317-wlanprio "chrt fehlt"; exit 0; }
+    done_list=""
+    for p in /proc/[0-9]*; do
+      c=$(cat $p/comm 2>/dev/null) || continue
+      case "$c" in
+        dhd_dpc*|dhd_rxf*|dhd_watchdog*|ksdioirqd*) ;;
+        *) continue ;;
+      esac
+      pid=${p#/proc/}
+      pol=$(awk '{print $41}' $p/stat 2>/dev/null)   # 0 = SCHED_OTHER, 1 = FIFO, 2 = RR
+      if [ "$pol" = 0 ]; then
+        chrt -f -p "$WLAN_RTPRIO" "$pid" 2>/dev/null && done_list="$done_list $c:fifo$WLAN_RTPRIO" || done_list="$done_list $c:fehler"
+      else
+        done_list="$done_list $c:schon-policy$pol"
+      fi
+    done
+    logger -t cs317-wlanprio "${done_list:- keine dhd-Threads gefunden}"
+    ;;
+esac
+exit 0

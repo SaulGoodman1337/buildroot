@@ -1,0 +1,14 @@
+#!/bin/sh
+# CS317, Kanal dev only: start the boot report job in the background
+# (/usr/sbin/bootdiag, writes /tmp/aa-proxy-bootdiag.log, RAM only).
+# Stable images (/etc/cs317-kanal = stabil) do not run it; the stable build
+# also removes the script.
+KANAL=$(cat /etc/cs317-kanal 2>/dev/null || echo dev)
+case "$1" in
+  start|"")
+    [ "$KANAL" = stabil ] && exit 0
+    [ -x /usr/sbin/bootdiag ] || exit 0
+    /usr/sbin/bootdiag </dev/null >/dev/null 2>&1 &
+    ;;
+esac
+exit 0

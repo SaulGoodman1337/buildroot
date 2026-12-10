@@ -30,8 +30,16 @@
 CFG=/etc/aa-proxy-rs/config.toml
 KANAL=$(cat /etc/cs317-kanal 2>/dev/null || echo dev)
 
-# set_key <key> <value>: replace or append a top-level key
+get_key() {
+  grep -E "^[[:space:]]*$1[[:space:]]*=" "$CFG" | head -n 1 | sed -E 's/^[^=]*=[[:space:]]*//'
+}
+
+# set_key <key> <value>: replace or append a top-level key.
+# Writes only when the value differs (10.12.2026): the channel keys below are
+# set on EVERY boot, and sed -i rewrote config.toml (in the /etc overlay on
+# the eMMC) each time even when nothing changed.
 set_key() {
+  [ "$(get_key "$1")" = "$2" ] && return 0
   if grep -qE "^[[:space:]]*$1[[:space:]]*=" "$CFG"; then
     sed -i -E "s/^([[:space:]]*$1[[:space:]]*=[[:space:]]*).*/\\1$2/" "$CFG"
   else
@@ -39,9 +47,6 @@ set_key() {
   fi
 }
 
-get_key() {
-  grep -E "^[[:space:]]*$1[[:space:]]*=" "$CFG" | head -n 1 | sed -E 's/^[^=]*=[[:space:]]*//'
-}
 
 case "$1" in
   start|"")

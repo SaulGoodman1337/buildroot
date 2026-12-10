@@ -18,7 +18,12 @@ echo "Running boot script"
 # idles the SDIO bus. With the default of 1 watchdog tick (10 ms) the bus
 # clock was released between two video frames (16-33 ms apart), so the first
 # packet of every frame and every touch waited for the chip's clock request.
-setenv bootargs "console=${console} rw root=/dev/mmcblk0p${bootpart} rootfstype=ext4 rootwait systemd.machine_id=${cpuid#} bcmdhd.dhd_idletime=0"
+# quiet (fast boot, 10.12.2026): the console is a 1.5 Mbaud UART and printk
+# writes to it synchronously, so every boot message held the boot up while it
+# was clocked out (~150 KB/s, 0.2-0.4 s for a 30-60 KB boot log). quiet only
+# limits the CONSOLE to warnings and worse; dmesg keeps every line (bootdiag
+# reads it from there).
+setenv bootargs "console=${console} rw root=/dev/mmcblk0p${bootpart} rootfstype=ext4 rootwait quiet systemd.machine_id=${cpuid#} bcmdhd.dhd_idletime=0"
 
 load ${devtype} ${devnum}:${bootpart} ${kernel_addr_r} ${prefix}${kernelimg}
 

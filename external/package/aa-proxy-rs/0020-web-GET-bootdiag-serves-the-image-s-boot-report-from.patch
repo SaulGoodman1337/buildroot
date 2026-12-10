@@ -1,0 +1,57 @@
+From f1c1602fa2babbaef51c2445b42026bd23c7ca5b Mon Sep 17 00:00:00 2001
+From: SaulGoodman1337 <4953452+SaulGoodman1337@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 09:49:28 +0000
+Subject: [PATCH] web: GET /bootdiag serves the image's boot report from RAM
+
+The CS317 dev image writes a boot report (phase timing of kernel, init
+scripts, Wi-Fi AP, Bluetooth, phone Wi-Fi/TCP, USB/AOA, plus dmesg and
+syslog) to /tmp/aa-proxy-bootdiag.log. Serve it as text/plain so a
+companion app can fetch it in every session; 404 while it is not
+written yet.
+---
+ src/web.rs | 22 ++++++++++++++++++++++
+ 1 file changed, 22 insertions(+)
+
+diff --git a/src/web.rs b/src/web.rs
+index 2e92915..bda7fcb 100644
+--- a/src/web.rs
++++ b/src/web.rs
+@@ -270,6 +270,7 @@ pub fn app(state: Arc<AppState>) -> Router {
+         .route("/version", get(version_handler))
+         .route("/latency-stats", get(latency_stats_handler))
+         .route("/sysinfo", get(sysinfo_handler))
++        .route("/bootdiag", get(bootdiag_handler))
+         .route("/ws", get(ws_handler))
+         .route("/ws/location", get(ws_location_handler))
+         .route("/raw-topic-data", post(raw_topic_data_handler))
+@@ -2014,6 +2015,27 @@ async fn sysinfo_handler(State(state): State<Arc<AppState>>) -> impl IntoRespons
+     Json(crate::sysinfo::report(&iface).await)
+ }
+ 
++/// Boot report of the current boot as plain text (written to RAM by the image's
++/// own boot diagnostics script, e.g. /usr/sbin/bootdiag on the CS317 dev image).
++/// 404 while it does not exist yet (the script waits for the first session).
++const BOOTDIAG_FILE: &str = "/tmp/aa-proxy-bootdiag.log";
++
++async fn bootdiag_handler() -> impl IntoResponse {
++    match tokio::fs::read(BOOTDIAG_FILE).await {
++        Ok(bytes) => Response::builder()
++            .status(StatusCode::OK)
++            .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
++            .header(header::CACHE_CONTROL, "no-store")
++            .body(Body::from(bytes))
++            .unwrap(),
++        Err(e) => Response::builder()
++            .status(StatusCode::NOT_FOUND)
++            .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
++            .body(Body::from(format!("no boot report yet ({}): {}\n", BOOTDIAG_FILE, e)))
++            .unwrap(),
++    }
++}
++
+ pub async fn version_handler() -> impl IntoResponse {
+     Json(json!({
+         "version": env!("CARGO_PKG_VERSION"),
+-- 
+2.43.0
+

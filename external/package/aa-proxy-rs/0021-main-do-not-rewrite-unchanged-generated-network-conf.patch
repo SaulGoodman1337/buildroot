@@ -1,0 +1,39 @@
+From 2fe1fb157434e1b513d6a34a3d9eaa1ac49661ba Mon Sep 17 00:00:00 2001
+From: SaulGoodman1337 <4953452+SaulGoodman1337@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 09:49:29 +0000
+Subject: [PATCH] main: do not rewrite unchanged generated network configs
+
+--generate-system-config runs on every boot and rewrote dnsmasq.conf and
+/etc/network/interfaces unconditionally. On images where /etc is an
+overlay on the persistent data partition this is a flash write and an
+overlay copy-up per boot for files that rarely change. Compare first and
+only write when the rendered content differs.
+---
+ src/main.rs | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/src/main.rs b/src/main.rs
+index 0b0a48c..090bb54 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1474,6 +1474,17 @@ fn generate_network_conf(config: &AppConfig, input: &str, output: &str) -> std::
+     let template = fs::read_to_string(input)?;
+     let rendered = render_template(&template, &[("WLAN_SUBNET", &config.wlan_subnet)]);
+ 
++    // Unchanged output is not written again: these files live in /etc, which is
++    // an overlay on the persistent data partition on some images, so an
++    // unconditional write costs a flash write (and an overlay copy-up) on
++    // every boot even though the content rarely changes.
++    if fs::read_to_string(output).map(|cur| cur == rendered).unwrap_or(false) {
++        info!(
++            "{} 💾 Generated file unchanged, not rewritten: <bold><green>{}</>",
++            NAME, output
++        );
++        return Ok(());
++    }
+     info!(
+         "{} 💾 Saving generated file as: <bold><green>{}</>",
+         NAME, output
+-- 
+2.43.0
+

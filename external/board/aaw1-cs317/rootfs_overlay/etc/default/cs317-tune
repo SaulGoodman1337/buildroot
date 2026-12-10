@@ -6,3 +6,8 @@
 # Every Wi-Fi/USB interrupt after a pause between video frames saves the
 # wake-up. 1 = allow it again (a little less power and heat).
 CPUIDLE_DEEP=0
+
+# WLAN_RTPRIO=50: SCHED_FIFO priority for the Wi-Fi driver threads dhd_dpc,
+# dhd_rxf and the dhd watchdog (S11wlanprio), so received frames leave the
+# SDIO bus at once even when both cores are busy. 0 = off (plain scheduling).
+WLAN_RTPRIO=50

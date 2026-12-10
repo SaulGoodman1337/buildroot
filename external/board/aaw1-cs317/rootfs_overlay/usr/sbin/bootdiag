@@ -1,0 +1,124 @@
+#!/bin/sh
+# CS317 boot report (Kanal dev only, started by /etc/init.d/S05bootdiag).
+#
+# Waits until the first Android Auto session is being proxied (aa-proxy-rs
+# "Starting to proxy data") or at most 120 s, lets the session run 10 s more,
+# then writes ONE text file to RAM:
+#   /tmp/aa-proxy-bootdiag.log   (/var/log -> /tmp, tmpfs; never the eMMC)
+# The app fetches it in every AA session over the reverse bridge
+# (GET /bootdiag, aa-proxy-rs patch 0020) and keeps it on the phone for its
+# log export; GET /download carries it too (glob /var/log/aa-proxy-*log).
+#
+# Contents: phase table in seconds of uptime (kernel, every init script,
+# Wi-Fi AP, Bluetooth, phone RFCOMM/Wi-Fi/TCP, USB/AOA to the radio, proxy
+# start), then the raw sources: fw_printenv, dmesg, init timing, hostapd log,
+# syslog, aa-proxy-rs log of this boot, ps, lsmod, interrupts, Wi-Fi state.
+OUT=/tmp/aa-proxy-bootdiag.log
+TMP=/tmp/.bootdiag.tmp
+AALOG=/var/log/aa-proxy-rs.log
+HLOG=/var/log/hostapd
+
+up() { read -r u _ < /proc/uptime; echo "$u"; }
+
+i=0
+while [ $i -lt 240 ]; do
+  grep -q "Starting to proxy data" $AALOG 2>/dev/null && break
+  sleep 0.5 2>/dev/null || usleep 500000
+  i=$((i + 1))
+done
+waited=$(up)
+sleep 10
+
+# wall clock <-> uptime at the same moment (all logs use the wall clock,
+# the dongle has no RTC, so only differences count)
+NOW_UP=$(up)
+NOW_EPOCH=$(date +%s)
+NOW_SOD=$(date -u +%H:%M:%S)
+
+# aa-proxy-rs log of THIS process run only (the file can hold earlier runs
+# after a restart): everything from the last "is starting" line on
+aalog() {
+  [ -f $AALOG ] || return 0
+  awk '/is starting/ { n = NR } { l[NR] = $0 } END { for (i = (n ? n : 1); i <= NR; i++) print l[i] }' < $AALOG
+}
+
+# "<uptime> <text>" for aa-proxy-rs lines "YYYY-MM-DD, HH:MM:SS.mmm ..."
+# via seconds of the day against NOW_SOD/NOW_UP (no mktime in busybox awk)
+aa_phase() {
+  aalog | sed 's/\x1b\[[0-9;]*m//g; s/<[^>]*>//g' | awk -v now="$NOW_SOD" -v nup="$NOW_UP" '
+    function sod(t,  a) { split(t, a, ":"); return a[1] * 3600 + a[2] * 60 + a[3] }
+    BEGIN {
+      n = split("is starting|Opened bluetooth adapter|AA Wireless Profile: registered|Initializing USB Manager|USB Manager: using UDC|Waiting for phone to connect|Trying to connect to|Successfully connected to device|inbound RFCOMM|Sending parameters via bluetooth|stage #|MD TCP server: listening|TCP server: new client connected|switching to accessory gadget|car asked AOA GET_PROTOCOL|received AOA start request|accessory gadget bound|accessory bulk pipes ready|Using FunctionFS accessory session|Starting to proxy data|bluetooth AA handshake error|USB init error|session time", m, "|")
+      nsod = sod(now)
+    }
+    {
+      if (match($0, /[0-9][0-9]:[0-9][0-9]:[0-9][0-9]\.[0-9]+/) == 0) next
+      t = substr($0, RSTART, RLENGTH)
+      for (k = 1; k <= n; k++) if (index($0, m[k])) {
+        d = nsod - sod(t); if (d < -43200) d += 86400; if (d > 43200) d -= 86400
+        txt = $0; sub(/^.*\] */, "", txt); sub(/^.*aa-proxy-rs */, "", txt)
+        printf "%8.2f  aa-proxy: %s\n", nup - d, substr(txt, 1, 110)
+        break
+      }
+    }'
+}
+
+# hostapd -t lines "<epoch.usec>: wlan0: ..." -> uptime
+hostapd_phase() {
+  [ -f $HLOG ] || return 0
+  awk -v ne="$NOW_EPOCH" -v nup="$NOW_UP" -F': ' '
+    /AP-ENABLED|AP-DISABLED|AP-STA-CONNECTED|AP-STA-DISCONNECTED|EAPOL-4WAY-HS-COMPLETED|associated|authenticated|pairwise key handshake/ {
+      printf "%8.2f  hostapd: %s\n", nup - (ne - $1), substr($0, index($0, ": ") + 2, 100)
+    }' < $HLOG
+}
+
+kernel_phase() {
+  dmesg | sed -n 's/^\[ *\([0-9.]*\)\] \(.*\)$/\1 \2/p' | awk '
+    /Booting Linux/ || /Freeing unused kernel memory/ || /Run .* as init process/ ||
+    /random: crng init done/ || /Firmware up/ || /dhd_bus_devreset|dhd_conf_set_country|Country code/ ||
+    /wlan0:/ && !s++ || /dwc3/ && !d++ || /mmcblk0: mmc0/ || /EXT4-fs \(mmcblk0p[12]\): mounted/ ||
+    /Bluetooth: hci0/ && !b++ || /usb .* new high-speed/ || /configfs-gadget/ && !g++ {
+      printf "%8.2f  kernel: %s\n", $1, substr($0, index($0, " ") + 1, 100)
+    }'
+}
+
+init_phase() {
+  [ -f /run/bootdiag.init ] || return 0
+  awk '{ if ($3 == "-") printf "%8.2f  init: %s\n", $2, $1;
+         else printf "%8.2f  init: %-22s bis %7.2f (%5.2f s)\n", $2, $1, $3, $3 - $2 }' < /run/bootdiag.init
+  [ -f /run/bootdiag.ap ] && awk '{ printf "%8.2f  hostapd-start: %s\n", $1, substr($0, index($0, " ") + 1) }' < /run/bootdiag.ap
+}
+
+{
+  echo "=== CS317 Boot-Diagnose (nur RAM, nur Kanal dev)"
+  echo "image:    $(head -n 1 /etc/image-version 2>/dev/null)"
+  echo "boot_id:  $(cat /proc/sys/kernel/random/boot_id 2>/dev/null)"
+  echo "jetzt:    uptime $NOW_UP s, Uhr $(date '+%F %T') (Epoch $NOW_EPOCH)"
+  echo "AA-Sitzung gesehen bei uptime $waited s (Wartezeit max. 120 s)"
+  echo "cmdline:  $(cat /proc/cmdline)"
+  echo "kernel:   $(uname -a)"
+  echo
+  echo "=== Phasen (Sekunden seit Kernelstart; Bootrom/SPL/U-Boot davor sind nicht enthalten)"
+  { kernel_phase; init_phase; hostapd_phase; aa_phase; } | sort -n -k1,1
+  echo
+  echo "=== fw_printenv"; fw_printenv 2>&1
+  echo; echo "=== init timing roh (/run/bootdiag.init)"; cat /run/bootdiag.init 2>/dev/null
+  echo; echo "=== /etc/init.d"; ls -la /etc/init.d 2>&1
+  echo; echo "=== /data/etc/init.d (Overlay-Kopien verdecken Image-Skripte)"; ls -la /data/etc/init.d 2>&1
+  echo; echo "=== dmesg"; dmesg
+  echo; echo "=== hostapd ($HLOG)"; cat $HLOG 2>/dev/null
+  echo; echo "=== iw dev wlan0 info"; iw dev wlan0 info 2>&1
+  echo; echo "=== syslog"; logread 2>/dev/null || cat /var/log/messages 2>/dev/null
+  echo; echo "=== aa-proxy-rs.log (dieser Lauf)"; aalog | sed 's/\x1b\[[0-9;]*m//g'
+  echo; echo "=== ps"; ps
+  echo; echo "=== lsmod"; lsmod 2>&1
+  echo; echo "=== free"; free 2>&1
+  echo; echo "=== /proc/interrupts"; cat /proc/interrupts
+  echo; echo "=== Thread-Prioritaeten (dhd, mmc, aa-proxy)"
+  for p in /proc/[0-9]*; do
+    c=$(cat $p/comm 2>/dev/null)
+    case "$c" in dhd*|*sdio*|*mmc*|aa-proxy*|irq/*) echo "${p#/proc/} $c $(awk '{print "prio=" $18 " nice=" $19 " policy=" $41}' $p/stat 2>/dev/null)";; esac
+  done
+} > $TMP 2>&1
+mv $TMP $OUT
+logger -t bootdiag "Boot-Bericht in $OUT ($(wc -c < $OUT) Bytes), AA-Sitzung bei uptime $waited s"

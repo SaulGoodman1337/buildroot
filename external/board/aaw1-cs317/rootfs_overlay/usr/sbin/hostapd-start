@@ -1,21 +1,36 @@
 #!/bin/sh
 # CS317: start hostapd with the generated channel width options
 # (ht_capab/vht_*, from {{CHANNEL_WIDTH_OPTIONS}} in /etc/hostapd.conf.in).
-# Order: as generated (80 MHz) -> 40 MHz (HT40 only) -> 20 MHz, each try
-# waits up to 8 s for state=ENABLED, so a wider channel can never leave the
-# dongle without Wi-Fi.
-# v2 (09.12.2026): 80 MHz failed on the first drive and the reason was only in
-# /var/log/hostapd, which the log download does not contain. Now the hostapd
-# error lines and the driver's channel flags for 36-48 go to syslog
-# (tag hostapd-start), plus the 40 MHz step in between.
+# Order: as generated (80 MHz) -> 40 MHz (HT40 only) -> 20 MHz, so a wider
+# channel can never leave the dongle without Wi-Fi.
+# v2 (09.12.2026): hostapd error lines and the driver's channel flags for
+# 36-48 go to syslog (tag hostapd-start), plus the 40 MHz step in between.
+# v3 (10.12.2026, fast boot):
+#   - polls hostapd every 100 ms instead of every second (the AP is usually
+#     ENABLED 0.2-0.5 s after the start, v2 always lost up to 1 s here)
+#   - a try fails at once when hostapd has exited (bad channel options) instead
+#     of waiting the full 8 s for state=ENABLED
+#   - remembers the width that came up (/data/.cs317-ap-width, written only
+#     when it CHANGES, so normally no eMMC write at all) and starts with it
+#     next boot: a width the driver refuses costs time once, not every boot.
+#     The cache is ignored when the generated options or the image differ from
+#     the ones it was made for (width changed in web UI/app, new firmware).
+#   - uptime stamps of every step to /run/bootdiag.ap (RAM, for bootdiag)
 CONF=/var/run/hostapd.conf
 LOG=/var/log/hostapd
+CACHE=/data/.cs317-ap-width
+STAMP=/run/bootdiag.ap
 
+up() { read -r u _ < /proc/uptime; echo "$u"; }
+stamp() { echo "$(up) $*" >> $STAMP; }
+
+# 0 = ENABLED, 1 = hostapd gone or not ENABLED within 8 s
 ap_up() {
   i=0
-  while [ $i -lt 8 ]; do
+  while [ $i -lt 80 ]; do
     hostapd_cli -i wlan0 status 2>/dev/null | grep -q '^state=ENABLED' && return 0
-    sleep 1
+    pidof hostapd >/dev/null 2>&1 || { [ $i -gt 2 ] && return 1; }
+    usleep 100000 2>/dev/null || sleep 1
     i=$((i + 1))
   done
   return 1
@@ -30,39 +45,76 @@ why() {
 }
 
 try() {
+  stamp "try $1"
   : > $LOG
   hostapd -B -t -f $LOG $CONF && ap_up
 }
 
+stop_ap() {
+  killall -q hostapd
+  i=0
+  while pidof hostapd >/dev/null 2>&1 && [ $i -lt 20 ]; do usleep 50000 2>/dev/null || sleep 1; i=$((i + 1)); done
+}
+
+to40() {
+  sed -i '/^vht_capab=/d;/^vht_oper_chwidth=/d;/^vht_oper_centr_freq_seg0_idx=/d' $CONF
+  echo 'vht_oper_chwidth=0' >> $CONF
+}
+to20() {
+  sed -i '/^ht_capab=/d;/^vht_capab=/d;/^vht_oper_chwidth=/d;/^vht_oper_centr_freq_seg0_idx=/d' $CONF
+}
+
+# remember the width that came up, only if it changed
+remember() {
+  new="$GEN|$1"
+  [ "$(cat $CACHE 2>/dev/null)" = "$new" ] || echo "$new" > $CACHE
+}
+
+stamp "start"
 # driver country (bcmdhd config.txt ccode/regrev; CN/38 = built-in default) into syslog
 dmesg 2>/dev/null | grep -E 'Country code:|set country' | tail -n 2 | while IFS= read -r l; do logger -t hostapd-start "  dhd:$l"; done
 
 opts=$(grep -E '^(ht_capab|vht_capab|vht_oper_chwidth|vht_oper_centr_freq_seg0_idx)=' $CONF | tr '\n' ' ')
-if try; then
-  logger -t hostapd-start "AP up with: ${opts:-20 MHz (no width options)}"
+# cache key: generated options + image version (a new image retries the wide channel)
+GEN=$( (echo "$opts"; head -n 1 /etc/image-version 2>/dev/null) | md5sum | cut -c1-8)
+if grep -q '^vht_oper_chwidth=1' $CONF; then FIRST=80; elif grep -q '^ht_capab=.*HT40' $CONF; then FIRST=40; else FIRST=20; fi
+
+# start with the width that worked last time for these options
+c=$(cat $CACHE 2>/dev/null)
+if [ "${c%|*}" = "$GEN" ]; then
+  case "${c#*|}" in
+    40) [ $FIRST = 80 ] && { to40; FIRST=40; logger -t hostapd-start "cache: 80 MHz kam zuletzt nicht hoch, starte mit 40 MHz"; } ;;
+    20) [ $FIRST != 20 ] && { to20; FIRST=20; logger -t hostapd-start "cache: breiter kam zuletzt nicht hoch, starte mit 20 MHz"; } ;;
+  esac
+fi
+
+if try $FIRST; then
+  stamp "AP up $FIRST MHz"
+  logger -t hostapd-start "AP up with: ${opts:-20 MHz (no width options)} (start $FIRST MHz)"
+  remember $FIRST
   exit 0
 fi
-logger -t hostapd-start "AP did not come up with: $opts"
+logger -t hostapd-start "AP did not come up with $FIRST MHz: $opts"
 why
-killall -q hostapd
-sleep 1
+stop_ap
 
-if grep -q '^vht_oper_chwidth=1' $CONF; then
-  sed -i '/^vht_capab=/d;/^vht_oper_chwidth=/d;/^vht_oper_centr_freq_seg0_idx=/d' $CONF
-  echo 'vht_oper_chwidth=0' >> $CONF
-  if try; then
+if [ $FIRST = 80 ]; then
+  to40
+  if try 40; then
+    stamp "AP up 40 MHz"
     logger -t hostapd-start "AP up at 40 MHz: $(grep '^ht_capab=' $CONF)"
+    remember 40
     exit 0
   fi
   logger -t hostapd-start "40 MHz did not come up either"
   why
-  killall -q hostapd
-  sleep 1
+  stop_ap
 fi
 
-sed -i '/^ht_capab=/d;/^vht_capab=/d;/^vht_oper_chwidth=/d;/^vht_oper_centr_freq_seg0_idx=/d' $CONF
-try
+to20
+try 20
 rc=$?
+stamp "fallback 20 MHz rc=$rc"
 logger -t hostapd-start "fallback 20 MHz start rc=$rc"
-[ $rc = 0 ] || why
+if [ $rc = 0 ]; then remember 20; else why; fi
 exit $rc
