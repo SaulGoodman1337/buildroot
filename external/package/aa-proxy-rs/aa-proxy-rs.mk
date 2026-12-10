@@ -39,18 +39,24 @@ endif
 # io-uring is intentionally disabled on all platforms for now.
 # Keep the guard on the package itself so the options are not selected
 # for boards that do not build this package.
+# media, overlay, companion-bt and web-ui are cargo features since patch 0013
+# (default on); --no-default-features drops them too, so boards that keep the
+# full feature set name them explicitly.
+AA_PROXY_RS_FULL_FEATURES = media,overlay,companion-bt,web-ui
 ifeq ($(BR2_PACKAGE_AA_PROXY_RS),y)
 ifeq ($(findstring aaw1-cs317,$(CONFIG_DIR)),aaw1-cs317)
 # CS317 (MIB2 build): passthrough only (mitm=false, plain_link instead of
 # WASM hooks), so no wasmtime/cranelift and no OpenSSL; MITM would still
 # work with rustls. Smaller binary, less RSS, faster start.
+# Also without media, overlay, companion-bt and the built-in web UI: the HTTP
+# API stays, "/" serves the board's own page (/usr/share/aa-proxy-rs/www).
 AA_PROXY_RS_CARGO_BUILD_OPTS += --no-default-features
 else ifeq ($(RUSTC_TARGET_NAME),arm-unknown-linux-gnueabihf)
 # disable wasm-scripting on armv6 (wasmtime doesn't support it)
-AA_PROXY_RS_CARGO_BUILD_OPTS += --no-default-features --features openssl-backend
+AA_PROXY_RS_CARGO_BUILD_OPTS += --no-default-features --features openssl-backend,$(AA_PROXY_RS_FULL_FEATURES)
 else
 # keep wasm-scripting, but disable io-uring
-AA_PROXY_RS_CARGO_BUILD_OPTS += --no-default-features --features wasm-scripting,openssl-backend
+AA_PROXY_RS_CARGO_BUILD_OPTS += --no-default-features --features wasm-scripting,openssl-backend,$(AA_PROXY_RS_FULL_FEATURES)
 endif
 endif
 

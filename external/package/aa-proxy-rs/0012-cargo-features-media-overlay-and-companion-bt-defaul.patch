@@ -1,0 +1,899 @@
+From 024558554a0aa69a2ac0751ff218e94b460bcc45 Mon Sep 17 00:00:00 2001
+From: SaulGoodman1337 <4953452+SaulGoodman1337@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 09:49:45 +0000
+Subject: [PATCH 12/13] cargo features media, overlay and companion-bt (default
+ on)
+
+Media taps, album art injection, display injection, the SDR UI preview,
+the video overlay engine and the companion Bluetooth channel were always
+compiled in, together with rusty_h264, rust_h264, fontdue and png.
+Builds that only run aa-proxy-rs as a passthrough proxy carry all of it
+without using it.
+
+Three new cargo features, all in "default", so a plain cargo build is
+unchanged:
+
+- media: media_tap, mpegts, album_art_inject, map_album_art(_h264),
+  display, inject_displays, sdr_ui_preview (+ rust_h264, png)
+- overlay: overlay, overlay_vars, overlay_data_api, v4l2_m2m, cvi_codec
+  (+ rusty_h264, rust_h264, fontdue); cvi now implies overlay
+- companion-bt: companion_bt, companion_http
+
+A disabled module is replaced by a stand-in from src/stub/ with the same
+API that does nothing (no channels registered, nothing injected, web
+endpoints answer "not built in"). mitm.rs, web.rs and main.rs need no cfg
+gates, which keeps merges with upstream changes cheap. bluetooth.rs skips
+the companion setup (incl. the pairable/discoverable step) when the
+feature is off; two media tap tests in mitm.rs are gated on media.
+
+Tested: cargo check for no features, each feature alone, media+overlay
+and the default set; cargo test --lib: 137 passed (default), 58 passed
+(--no-default-features).
+---
+ Cargo.toml                     |  23 +++++--
+ src/bluetooth.rs               |   7 +++
+ src/lib.rs                     |  60 ++++++++++++++++++
+ src/mitm.rs                    |   2 +
+ src/stub/album_art_inject.rs   |  45 +++++++++++++
+ src/stub/companion_bt.rs       |  25 ++++++++
+ src/stub/companion_http.rs     |   1 +
+ src/stub/cvi_codec.rs          |   1 +
+ src/stub/display.rs            |  47 ++++++++++++++
+ src/stub/inject_displays.rs    |  79 +++++++++++++++++++++++
+ src/stub/map_album_art.rs      |  52 +++++++++++++++
+ src/stub/map_album_art_h264.rs |  14 +++++
+ src/stub/media_tap.rs          | 108 +++++++++++++++++++++++++++++++
+ src/stub/mpegts.rs             |   1 +
+ src/stub/overlay.rs            | 112 +++++++++++++++++++++++++++++++++
+ src/stub/overlay_data_api.rs   |  18 ++++++
+ src/stub/overlay_vars.rs       |   8 +++
+ src/stub/sdr_ui_preview.rs     |  17 +++++
+ src/stub/v4l2_m2m.rs           |   1 +
+ 19 files changed, 615 insertions(+), 6 deletions(-)
+ create mode 100644 src/stub/album_art_inject.rs
+ create mode 100644 src/stub/companion_bt.rs
+ create mode 100644 src/stub/companion_http.rs
+ create mode 100644 src/stub/cvi_codec.rs
+ create mode 100644 src/stub/display.rs
+ create mode 100644 src/stub/inject_displays.rs
+ create mode 100644 src/stub/map_album_art.rs
+ create mode 100644 src/stub/map_album_art_h264.rs
+ create mode 100644 src/stub/media_tap.rs
+ create mode 100644 src/stub/mpegts.rs
+ create mode 100644 src/stub/overlay.rs
+ create mode 100644 src/stub/overlay_data_api.rs
+ create mode 100644 src/stub/overlay_vars.rs
+ create mode 100644 src/stub/sdr_ui_preview.rs
+ create mode 100644 src/stub/v4l2_m2m.rs
+
+diff --git a/Cargo.toml b/Cargo.toml
+index 9aee859..2d288ff 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -12,7 +12,18 @@ repository = 'https://github.com/manio/aa-proxy-rs'
+ default-run = "aa-proxy-rs"
+ 
+ [features]
+-default = ["wasm-scripting", "io-uring", "openssl-backend"]
++default = ["wasm-scripting", "io-uring", "openssl-backend", "media", "overlay", "companion-bt"]
++# The following three are on by default, so a plain `cargo build` keeps every function.
++# Builds that run aa-proxy-rs as a pure passthrough proxy (no MITM video work) can leave
++# them out to save binary size and RAM; the disabled modules are replaced by no-op stubs
++# from src/stub/, so the rest of the code needs no cfg gates.
++# Media taps, album art injection (map/H.264), extra display injection, SDR UI preview.
++media = ["dep:rust_h264", "dep:png"]
++# Video overlay engine (H.264 re-encode, fonts, V4L2/CVI hardware codecs, /ws/overlay).
++overlay = ["dep:rusty_h264", "dep:rust_h264", "dep:fontdue"]
++# Companion app channel over Bluetooth RFCOMM (REST tunnel, HMAC token).
++companion-bt = []
++
+ # Legacy openssl TLS backend (src/ssl_openssl.rs), for head units that only
+ # offer suites rustls cannot negotiate (e.g. TLS_RSA_WITH_AES_128_CBC_SHA).
+ # On by default. Build without it to drop the openssl dependency (rustls only).
+@@ -25,7 +36,7 @@ io-uring = ["dep:tokio-uring"]
+ # Hardware H.264 codec of the Sophgo SG2000/SG2002 (Milk-V Duo S) for the video overlay,
+ # through the vendor cvi_mpi libraries. Needs, at build time, CVI_MPI_INC (cvi_mpi headers)
+ # and CVI_MPI_LIB (libsys/libvenc/libvdec/libatomic for the target), see build.rs.
+-cvi = ["dep:cc"]
++cvi = ["dep:cc", "overlay"]
+ wasm-scripting = ["wasmtime", "wasmtime/component-model", "wasmtime-wasi", "notify"]
+ 
+ [dependencies]
+@@ -88,14 +99,14 @@ wasmtime = { version = "38", features = ["async"], optional = true }
+ wasmtime-wasi = { version = "38", optional = true }
+ notify = { version = "8", optional = true }
+ ureq = "2"
+-rust_h264 = "0.4"
++rust_h264 = { version = "0.4", optional = true }
+ # no default features: the default "global-alloc" installs rusty_alloc as the
+ # process-wide allocator, which reserves a 1 GiB (fallback: 64 MiB) committed
+ # arena on the first allocation and aborts on low-RAM boards (e.g. RV1103 aaw2b)
+-rusty_h264 = { version = "0.16", default-features = false, features = ["std", "asm"] }
+-png = "0.17"
++rusty_h264 = { version = "0.16", default-features = false, features = ["std", "asm"], optional = true }
++png = { version = "0.17", optional = true }
+ wpactrl = "0.5.1"
+-fontdue = "0.9.4"
++fontdue = { version = "0.9.4", optional = true }
+ 
+ [patch.crates-io]
+ tokio-uring = { git = "https://github.com/manio/tokio-uring", branch = "musl-riscv" }
+diff --git a/src/bluetooth.rs b/src/bluetooth.rs
+index 97e607d..f1218c1 100644
+--- a/src/bluetooth.rs
++++ b/src/bluetooth.rs
+@@ -5779,6 +5779,13 @@ impl Bluetooth {
+             info!("{} 📱 Companion Classic BT profile: disabled", NAME);
+             return Ok(());
+         }
++        if !cfg!(feature = "companion-bt") {
++            info!(
++                "{} 📱 Companion Classic BT profile: not built in (companion-bt feature off)",
++                NAME
++            );
++            return Ok(());
++        }
+ 
+         if self.companion_pairing_agent.is_none() {
+             match crate::companion_bt::register_companion_pairing_agent(&self.session).await {
+diff --git a/src/lib.rs b/src/lib.rs
+index 2740cc2..404f370 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,3 +1,7 @@
++#[cfg(feature = "media")]
++pub mod album_art_inject;
++#[cfg(not(feature = "media"))]
++#[path = "stub/album_art_inject.rs"]
+ pub mod album_art_inject;
+ pub mod aoa;
+ pub mod bluetooth;
+@@ -7,20 +11,40 @@ pub mod bt_sco;
+ pub mod bt_sco_echo;
+ pub mod bt_sco_media_bridge;
+ pub mod button;
++#[cfg(feature = "companion-bt")]
++pub mod companion_bt;
++#[cfg(not(feature = "companion-bt"))]
++#[path = "stub/companion_bt.rs"]
+ pub mod companion_bt;
++#[cfg(feature = "companion-bt")]
++pub mod companion_http;
++#[cfg(not(feature = "companion-bt"))]
++#[path = "stub/companion_http.rs"]
+ pub mod companion_http;
+ pub mod companion_protocol;
+ pub mod config;
+ pub mod config_types;
+ pub mod crash;
++#[cfg(feature = "overlay")]
++pub mod cvi_codec;
++#[cfg(not(feature = "overlay"))]
++#[path = "stub/cvi_codec.rs"]
+ pub mod cvi_codec;
+ pub mod device_info;
++#[cfg(feature = "media")]
++pub mod display;
++#[cfg(not(feature = "media"))]
++#[path = "stub/display.rs"]
+ pub mod display;
+ pub mod ev;
+ pub mod ffs_io;
+ pub mod hfp_guard;
+ pub mod hostapd_width;
+ pub mod hu_input;
++#[cfg(feature = "media")]
++pub mod inject_displays;
++#[cfg(not(feature = "media"))]
++#[path = "stub/inject_displays.rs"]
+ pub mod inject_displays;
+ pub mod io_backend;
+ #[cfg(not(feature = "io-uring"))]
+@@ -29,15 +53,43 @@ pub mod io_tokio;
+ pub mod io_uring;
+ pub mod latency_stats;
+ pub mod led;
++#[cfg(feature = "media")]
+ pub mod map_album_art;
++#[cfg(not(feature = "media"))]
++#[path = "stub/map_album_art.rs"]
++pub mod map_album_art;
++#[cfg(feature = "media")]
++pub mod map_album_art_h264;
++#[cfg(not(feature = "media"))]
++#[path = "stub/map_album_art_h264.rs"]
+ pub mod map_album_art_h264;
++#[cfg(feature = "media")]
++pub mod media_tap;
++#[cfg(not(feature = "media"))]
++#[path = "stub/media_tap.rs"]
+ pub mod media_tap;
+ pub mod mitm;
+ pub mod mitm_prettyprint;
++#[cfg(feature = "media")]
++pub mod mpegts;
++#[cfg(not(feature = "media"))]
++#[path = "stub/mpegts.rs"]
+ pub mod mpegts;
+ pub mod mtp;
++#[cfg(feature = "overlay")]
+ pub mod overlay;
++#[cfg(not(feature = "overlay"))]
++#[path = "stub/overlay.rs"]
++pub mod overlay;
++#[cfg(feature = "overlay")]
++pub mod overlay_data_api;
++#[cfg(not(feature = "overlay"))]
++#[path = "stub/overlay_data_api.rs"]
+ pub mod overlay_data_api;
++#[cfg(feature = "overlay")]
++pub mod overlay_vars;
++#[cfg(not(feature = "overlay"))]
++#[path = "stub/overlay_vars.rs"]
+ pub mod overlay_vars;
+ pub mod packet_fragment;
+ pub mod phone_keepawake;
+@@ -48,6 +100,10 @@ pub mod proxy;
+ pub mod script_wasm;
+ pub mod sdr_snapshot;
+ pub mod sdr_ui;
++#[cfg(feature = "media")]
++pub mod sdr_ui_preview;
++#[cfg(not(feature = "media"))]
++#[path = "stub/sdr_ui_preview.rs"]
+ pub mod sdr_ui_preview;
+ pub mod ssl;
+ #[cfg(feature = "openssl-backend")]
+@@ -56,6 +112,10 @@ pub mod ssl_rustls;
+ pub mod sysinfo;
+ pub mod usb_functionfs;
+ pub mod usb_stream;
++#[cfg(feature = "overlay")]
++pub mod v4l2_m2m;
++#[cfg(not(feature = "overlay"))]
++#[path = "stub/v4l2_m2m.rs"]
+ pub mod v4l2_m2m;
+ pub mod vendor_ext;
+ #[cfg(feature = "wasm-scripting")]
+diff --git a/src/mitm.rs b/src/mitm.rs
+index d0160db..40d7173 100644
+--- a/src/mitm.rs
++++ b/src/mitm.rs
+@@ -5396,6 +5396,7 @@ mod tests {
+     }
+ 
+     #[test]
++    #[cfg(feature = "media")]
+     fn media_tap_keeps_single_frame_packets_intact() {
+         let mut ctx = test_ctx();
+         let pkt = test_packet(
+@@ -5412,6 +5413,7 @@ mod tests {
+     }
+ 
+     #[test]
++    #[cfg(feature = "media")]
+     fn media_tap_reassembles_fragmented_packets() {
+         let mut ctx = test_ctx();
+         let first = test_packet(0x21, FRAME_TYPE_FIRST, Some(6), &[0x00, 0x01, 0xAA]);
+diff --git a/src/stub/album_art_inject.rs b/src/stub/album_art_inject.rs
+new file mode 100644
+index 0000000..14896a5
+--- /dev/null
++++ b/src/stub/album_art_inject.rs
+@@ -0,0 +1,45 @@
++//! No-op stand-in for `album_art_inject` when the `media` cargo feature is off.
++//! The injector never rewrites anything: every packet is forwarded unchanged.
++use crate::config::AppConfig;
++use crate::mitm::Packet;
++
++#[allow(dead_code)]
++pub(crate) enum AlbumArtProcessResult {
++    Forward,
++    Drop,
++    Replace(Vec<Packet>),
++}
++
++#[derive(Default)]
++pub(crate) struct MapAlbumArtInjector {
++    media_playback_channel: Option<u8>,
++}
++
++impl MapAlbumArtInjector {
++    pub(crate) fn clear(&mut self) {}
++
++    pub(crate) fn set_media_playback_channel(&mut self, channel: Option<u8>) {
++        self.media_playback_channel = channel;
++    }
++
++    pub(crate) fn media_playback_channel(&self) -> Option<u8> {
++        self.media_playback_channel
++    }
++
++    pub(crate) fn take_pending_metadata_emit(&mut self, _cfg: &AppConfig) -> Option<Vec<Packet>> {
++        None
++    }
++
++    pub(crate) fn process_packet(
++        &mut self,
++        _pkt: &Packet,
++        _message_id: i32,
++        _cfg: &AppConfig,
++    ) -> AlbumArtProcessResult {
++        AlbumArtProcessResult::Forward
++    }
++}
++
++pub(crate) fn set_global_metadata_text_prefix(_prefix: Option<String>) -> u64 {
++    0
++}
+diff --git a/src/stub/companion_bt.rs b/src/stub/companion_bt.rs
+new file mode 100644
+index 0000000..2a3ca2c
+--- /dev/null
++++ b/src/stub/companion_bt.rs
+@@ -0,0 +1,25 @@
++//! No-op stand-in for `companion_bt` when the `companion-bt` cargo feature is off.
++//! Every registration fails, so the Bluetooth code logs it and goes on without the
++//! companion RFCOMM channels (bluetooth.rs also skips the pairable/discoverable step).
++use crate::web::AppState;
++use bluer::agent::AgentHandle;
++use bluer::rfcomm::ProfileHandle;
++use bluer::Session;
++
++type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
++
++const NOT_BUILT: &str = "companion-bt feature not built in";
++
++pub async fn register_companion_pairing_agent(_session: &Session) -> Result<AgentHandle> {
++    Err(NOT_BUILT.into())
++}
++
++pub async fn register_companion_bt_profile(_session: &Session) -> Result<ProfileHandle> {
++    Err(NOT_BUILT.into())
++}
++
++pub async fn register_companion_spp_profile(_session: &Session) -> Result<ProfileHandle> {
++    Err(NOT_BUILT.into())
++}
++
++pub fn spawn_companion_bt_accept_loop(_handle: ProfileHandle, _state: AppState) {}
+diff --git a/src/stub/companion_http.rs b/src/stub/companion_http.rs
+new file mode 100644
+index 0000000..cb832b6
+--- /dev/null
++++ b/src/stub/companion_http.rs
+@@ -0,0 +1 @@
++//! No-op stand-in for `companion_http` when the `companion-bt` cargo feature is off.
+diff --git a/src/stub/cvi_codec.rs b/src/stub/cvi_codec.rs
+new file mode 100644
+index 0000000..a2d960c
+--- /dev/null
++++ b/src/stub/cvi_codec.rs
+@@ -0,0 +1 @@
++//! No-op stand-in for `cvi_codec` when its cargo feature is off.
+diff --git a/src/stub/display.rs b/src/stub/display.rs
+new file mode 100644
+index 0000000..f96d0c3
+--- /dev/null
++++ b/src/stub/display.rs
+@@ -0,0 +1,47 @@
++//! No-op stand-in for `display` when the `media` cargo feature is off.
++//! No display services are injected, so no channel ever needs synthesized replies.
++use crate::config::AppConfig;
++use crate::mitm::protos::{DisplayType, ServiceDiscoveryResponse};
++use crate::mitm::{ModifyContext, Packet, ProxyType};
++use tokio::sync::mpsc::Sender;
++
++pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
++
++#[derive(Default)]
++pub struct InjectedMediaState;
++
++#[derive(Clone, Debug)]
++pub struct InjectedDisplayService {
++    pub media_service_id: i32,
++    pub input_service_id: Option<i32>,
++    pub display_type: DisplayType,
++    pub inject_display_id: String,
++}
++
++pub fn add_display_services(
++    _msg: &mut ServiceDiscoveryResponse,
++    _cfg: &AppConfig,
++) -> Vec<InjectedDisplayService> {
++    Vec::new()
++}
++
++pub fn emulate_injected_media_packet(
++    _proxy_type: ProxyType,
++    _pkt: &mut Packet,
++    _ctx: &mut ModifyContext,
++    _reassembled_frame: Option<&[u8]>,
++    _has_fragment_state: bool,
++) -> Result<bool> {
++    Ok(false)
++}
++
++pub fn maybe_emit_pending_injected_focus(
++    _proxy_type: ProxyType,
++    _ctx: &mut ModifyContext,
++    _cfg: &AppConfig,
++    _tx: &Sender<Packet>,
++) -> Result<()> {
++    Ok(())
++}
++
++pub fn observe_real_video_focus(_pkt: &Packet, _ctx: &mut ModifyContext) {}
+diff --git a/src/stub/inject_displays.rs b/src/stub/inject_displays.rs
+new file mode 100644
+index 0000000..9bc8a15
+--- /dev/null
++++ b/src/stub/inject_displays.rs
+@@ -0,0 +1,79 @@
++//! No-op stand-in for `inject_displays` when the `media` cargo feature is off.
++//! The display list is always empty; changes are refused with an error.
++use crate::mitm::protos::DisplayType;
++use anyhow::{anyhow, Result};
++use serde::{Deserialize, Serialize};
++use std::path::{Path, PathBuf};
++
++const NOT_BUILT: &str = "display injection not built in (media feature off)";
++
++#[derive(Debug, Clone, Default, Serialize, Deserialize)]
++#[serde(default)]
++pub struct InjectDisplaysFile {
++    pub enabled: bool,
++    pub displays: Vec<InjectDisplayProfile>,
++}
++
++#[derive(Debug, Clone, Default, Serialize, Deserialize)]
++#[serde(default)]
++pub struct InjectDisplayProfile {
++    pub id: String,
++    pub name: String,
++    pub enabled: bool,
++    #[serde(skip)]
++    pub display_type: DisplayType,
++}
++
++#[derive(Debug, Clone, Serialize)]
++pub struct InjectDisplaysResponse {
++    pub enabled: bool,
++    pub requires_reconnect: bool,
++    pub display_id_mode: &'static str,
++    pub file: String,
++    pub displays: Vec<InjectDisplayProfile>,
++}
++
++#[derive(Debug, Clone, Deserialize)]
++pub struct InjectDisplaysSettingsUpdate {
++    pub enabled: Option<bool>,
++}
++
++pub fn read_inject_displays_file_sync(_path: &Path) -> Result<InjectDisplaysFile> {
++    Ok(InjectDisplaysFile::default())
++}
++
++pub async fn list_displays(path: PathBuf) -> Result<InjectDisplaysResponse> {
++    Ok(InjectDisplaysResponse {
++        enabled: false,
++        requires_reconnect: false,
++        display_id_mode: "disabled",
++        file: path.to_string_lossy().into_owned(),
++        displays: Vec::new(),
++    })
++}
++
++pub async fn update_settings(
++    _path: PathBuf,
++    _update: InjectDisplaysSettingsUpdate,
++) -> Result<InjectDisplaysResponse> {
++    Err(anyhow!(NOT_BUILT))
++}
++
++pub async fn add_display(
++    _path: PathBuf,
++    _profile: InjectDisplayProfile,
++) -> Result<InjectDisplaysResponse> {
++    Err(anyhow!(NOT_BUILT))
++}
++
++pub async fn upsert_display(
++    _path: PathBuf,
++    _id: &str,
++    _profile: InjectDisplayProfile,
++) -> Result<InjectDisplaysResponse> {
++    Err(anyhow!(NOT_BUILT))
++}
++
++pub async fn delete_display(_path: PathBuf, _id: &str) -> Result<Option<InjectDisplaysResponse>> {
++    Err(anyhow!(NOT_BUILT))
++}
+diff --git a/src/stub/map_album_art.rs b/src/stub/map_album_art.rs
+new file mode 100644
+index 0000000..9a4720f
+--- /dev/null
++++ b/src/stub/map_album_art.rs
+@@ -0,0 +1,52 @@
++//! No-op stand-in for `map_album_art` when the `media` cargo feature is off.
++//! Uploads are refused, nothing is stored and the status reports the feature as off.
++use crate::config::AppConfig;
++use serde::Serialize;
++
++const NOT_BUILT: &str = "map album art not built in (media feature off)";
++
++#[derive(Default)]
++pub(crate) struct LatestAlbumArtStore;
++
++impl LatestAlbumArtStore {
++    pub(crate) fn set_png(&self, _source: impl Into<String>, _png: Vec<u8>) -> u64 {
++        0
++    }
++
++    pub(crate) fn clear(&self) -> u64 {
++        0
++    }
++}
++
++static GLOBAL_STORE: LatestAlbumArtStore = LatestAlbumArtStore;
++
++pub(crate) fn global_album_art_store() -> &'static LatestAlbumArtStore {
++    &GLOBAL_STORE
++}
++
++#[derive(Clone, Debug)]
++pub(crate) struct ResolvedAlbumArt {
++    pub source: String,
++    pub png: Vec<u8>,
++}
++
++#[derive(Clone, Debug, Serialize)]
++pub(crate) struct AlbumArtStatus {
++    pub enabled: bool,
++    pub built_in: bool,
++}
++
++pub(crate) fn validate_png(_data: &[u8], _max_bytes: usize) -> Result<(), String> {
++    Err(NOT_BUILT.to_string())
++}
++
++pub(crate) fn replacement_png_for_config(_cfg: &AppConfig) -> Option<ResolvedAlbumArt> {
++    None
++}
++
++pub(crate) fn status_for_config(_cfg: &AppConfig) -> AlbumArtStatus {
++    AlbumArtStatus {
++        enabled: false,
++        built_in: false,
++    }
++}
+diff --git a/src/stub/map_album_art_h264.rs b/src/stub/map_album_art_h264.rs
+new file mode 100644
+index 0000000..0270d81
+--- /dev/null
++++ b/src/stub/map_album_art_h264.rs
+@@ -0,0 +1,14 @@
++//! No-op stand-in for `map_album_art_h264` when the `media` cargo feature is off.
++use crate::config::AppConfig;
++
++pub(crate) fn is_active(_cfg: &AppConfig) -> bool {
++    false
++}
++
++pub(crate) fn maybe_feed_media_frame(
++    _cfg: &AppConfig,
++    _channel: u8,
++    _inject_display_id: Option<&str>,
++    _frame_data: &[u8],
++) {
++}
+diff --git a/src/stub/media_tap.rs b/src/stub/media_tap.rs
+new file mode 100644
+index 0000000..90154b7
+--- /dev/null
++++ b/src/stub/media_tap.rs
+@@ -0,0 +1,108 @@
++//! No-op stand-in for `media_tap` when the `media` cargo feature is off.
++//! Sinks keep their stream info (cheap, used for logging) but carry no data, the TCP tap
++//! server never listens and media messages are neither reassembled nor tapped.
++use std::collections::HashMap;
++use std::sync::Arc;
++
++use crate::mitm::protos::{AudioStreamType, DisplayType, MediaCodecType};
++use crate::mitm::{Packet, ProxyType};
++
++#[derive(Clone, Copy, Debug)]
++pub struct AudioStreamConfig {
++    pub sample_rate: u32,
++    pub channels: u32,
++    pub bits: u32,
++}
++
++#[derive(Clone, Copy, Debug)]
++pub enum MediaStreamKind {
++    Video {
++        codec: MediaCodecType,
++        display_type: DisplayType,
++    },
++    Audio {
++        codec: MediaCodecType,
++        audio_type: AudioStreamType,
++    },
++}
++
++#[derive(Clone, Copy, Debug)]
++pub struct MediaStreamInfo {
++    pub kind: MediaStreamKind,
++    pub audio_config: Option<AudioStreamConfig>,
++}
++
++#[derive(Clone)]
++pub struct MediaSink {
++    stream_info: Arc<tokio::sync::Mutex<Option<MediaStreamInfo>>>,
++}
++
++impl MediaSink {
++    pub fn new(_capacity: usize) -> Self {
++        Self {
++            stream_info: Arc::new(tokio::sync::Mutex::new(None)),
++        }
++    }
++
++    pub async fn set_video_stream_info(&self, codec: MediaCodecType, display_type: DisplayType) {
++        *self.stream_info.lock().await = Some(MediaStreamInfo {
++            kind: MediaStreamKind::Video {
++                codec,
++                display_type,
++            },
++            audio_config: None,
++        });
++    }
++
++    pub async fn set_audio_stream_info(
++        &self,
++        codec: MediaCodecType,
++        audio_type: AudioStreamType,
++        audio_config: Option<AudioStreamConfig>,
++    ) {
++        *self.stream_info.lock().await = Some(MediaStreamInfo {
++            kind: MediaStreamKind::Audio { codec, audio_type },
++            audio_config,
++        });
++    }
++
++    pub async fn get_stream_info(&self) -> Option<MediaStreamInfo> {
++        *self.stream_info.lock().await
++    }
++
++    pub fn has_subscribers(&self) -> bool {
++        false
++    }
++
++    pub async fn get_idr_burst_version(&self) -> Option<(u64, usize)> {
++        None
++    }
++
++    pub fn reset_for_new_session(&self) {}
++}
++
++/// The tap server is not built in: log once per port and return.
++pub async fn media_tcp_server(port: u16, label: String, _sink: MediaSink, _wait: bool) {
++    log::debug!("media tap {} on port {} not built in (media feature off)", label, port);
++}
++
++#[allow(dead_code)]
++pub(crate) struct MediaFrameBuffer {
++    pub(crate) expected_len: Option<usize>,
++    pub(crate) data: Vec<u8>,
++}
++
++pub(crate) fn reassemble_media_packet(
++    _media_fragments: &mut HashMap<u8, MediaFrameBuffer>,
++    _pkt: &Packet,
++) -> Option<Vec<u8>> {
++    None
++}
++
++pub(crate) async fn tap_media_message(
++    _proxy_type: ProxyType,
++    _pkt: &Packet,
++    _sink: &MediaSink,
++    _frame_data: &[u8],
++) {
++}
+diff --git a/src/stub/mpegts.rs b/src/stub/mpegts.rs
+new file mode 100644
+index 0000000..1234505
+--- /dev/null
++++ b/src/stub/mpegts.rs
+@@ -0,0 +1 @@
++//! No-op stand-in for `mpegts` when the `media` cargo feature is off.
+diff --git a/src/stub/overlay.rs b/src/stub/overlay.rs
+new file mode 100644
+index 0000000..21acd83
+--- /dev/null
++++ b/src/stub/overlay.rs
+@@ -0,0 +1,112 @@
++//! No-op stand-in for `overlay` when the `overlay` cargo feature is off.
++//! No video channel is ever registered, so video frames are forwarded untouched. The web API
++//! for overlay files keeps working on plain files (it only needs the path helpers below).
++use crate::mitm::protos::ServiceDiscoveryResponse;
++use serde::{Deserialize, Serialize};
++use std::collections::HashMap;
++use std::path::{Path, PathBuf};
++
++/// Overlay settings as stored in the overlay JSON file. Without the renderer the values are
++/// only checked and stored; unknown fields are kept so a round trip does not lose settings.
++#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
++#[serde(default)]
++pub struct OverlayConfig {
++    pub text: String,
++    pub poll_interval_ms: u64,
++    pub box_opacity_percent: u8,
++    pub offset_x_px: Option<usize>,
++    pub offset_y_px: Option<usize>,
++    pub box_padding_x_px: usize,
++    pub box_padding_y_px: usize,
++    pub text_scale: usize,
++    pub max_display_lines: usize,
++    pub max_line_chars: usize,
++    pub h264_encoder_qp: u8,
++    pub h264_encoder_gop: u32,
++    #[serde(flatten)]
++    pub other: serde_json::Map<String, serde_json::Value>,
++}
++
++impl Default for OverlayConfig {
++    fn default() -> Self {
++        Self {
++            text: String::new(),
++            poll_interval_ms: 250,
++            box_opacity_percent: 60,
++            offset_x_px: None,
++            offset_y_px: None,
++            box_padding_x_px: 8,
++            box_padding_y_px: 8,
++            text_scale: 2,
++            max_display_lines: 4,
++            max_line_chars: 48,
++            h264_encoder_qp: 26,
++            h264_encoder_gop: 30,
++            other: serde_json::Map::new(),
++        }
++    }
++}
++
++pub fn valid_display_overlay_id(id: &str) -> bool {
++    !id.is_empty()
++        && id.len() <= 64
++        && id
++            .bytes()
++            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
++}
++
++pub fn display_overlay_path(main_path: &Path, id: &str) -> Option<PathBuf> {
++    if !valid_display_overlay_id(id) {
++        return None;
++    }
++    let s = main_path.to_string_lossy();
++    let main = if s.trim().is_empty() {
++        PathBuf::from(crate::config::DEFAULT_OVERLAY_TEXT_PATH)
++    } else {
++        PathBuf::from(s.trim())
++    };
++    Some(main.with_file_name(format!("overlay_{id}.json")))
++}
++
++pub fn is_active_for_packet(
++    _channel: u8,
++    _flags: u8,
++    _overlay_text_path: &Path,
++    _overlay_font_path: &Path,
++) -> bool {
++    false
++}
++
++pub fn is_registered_video_channel(_channel: u8) -> bool {
++    false
++}
++
++pub fn observe_codec_config(_channel: u8, _frame_data: &[u8]) {}
++
++pub fn enqueue_video_media_message(
++    _channel: u8,
++    _base_flags: u8,
++    _frame_data: Vec<u8>,
++    _out_tx: tokio::sync::mpsc::Sender<crate::mitm::Packet>,
++) {
++}
++
++pub fn process_video_media_message(_channel: u8, frame_data: Vec<u8>) -> (Vec<Vec<u8>>, bool) {
++    (vec![frame_data], false)
++}
++
++#[allow(clippy::too_many_arguments)]
++pub fn register_video_channels_from_sdr(
++    _sdr: &mut ServiceDiscoveryResponse,
++    enabled: bool,
++    _overlay_text_path: &Path,
++    _overlay_font_path: &Path,
++    _hw_accel: crate::config::OverlayHwAccel,
++    _v4l2_decoder: &str,
++    _v4l2_encoder: &str,
++    _injected_display_ids: &HashMap<u8, String>,
++) {
++    if enabled {
++        log::warn!("video overlay requested, but the overlay feature is not built in");
++    }
++}
+diff --git a/src/stub/overlay_data_api.rs b/src/stub/overlay_data_api.rs
+new file mode 100644
+index 0000000..a425e6e
+--- /dev/null
++++ b/src/stub/overlay_data_api.rs
+@@ -0,0 +1,18 @@
++//! No-op stand-in for `overlay_data_api` when the `overlay` cargo feature is off.
++use axum::extract::ws::WebSocketUpgrade;
++use axum::http::StatusCode;
++use axum::response::IntoResponse;
++
++const NOT_BUILT: (StatusCode, &str) = (StatusCode::NOT_FOUND, "overlay feature not built in");
++
++pub async fn get_data() -> impl IntoResponse {
++    NOT_BUILT
++}
++
++pub async fn post_data() -> impl IntoResponse {
++    NOT_BUILT
++}
++
++pub async fn websocket(_ws: WebSocketUpgrade) -> impl IntoResponse {
++    NOT_BUILT
++}
+diff --git a/src/stub/overlay_vars.rs b/src/stub/overlay_vars.rs
+new file mode 100644
+index 0000000..297bbd5
+--- /dev/null
++++ b/src/stub/overlay_vars.rs
+@@ -0,0 +1,8 @@
++//! No-op stand-in for `overlay_vars` when the `overlay` cargo feature is off.
++use crate::ev::BatteryData;
++
++/// Overlay variables only feed the overlay renderer; without it there is nothing to update.
++pub fn update_battery(_data: &BatteryData) {}
++
++/// Nothing consumes the live variables without the overlay, so no collector is started.
++pub fn spawn_ws_collector(_rx: tokio::sync::broadcast::Receiver<crate::web::ServerEvent>) {}
+diff --git a/src/stub/sdr_ui_preview.rs b/src/stub/sdr_ui_preview.rs
+new file mode 100644
+index 0000000..42a177a
+--- /dev/null
++++ b/src/stub/sdr_ui_preview.rs
+@@ -0,0 +1,17 @@
++//! No-op stand-in for `sdr_ui_preview` when the `media` cargo feature is off.
++use crate::mitm::MediaSink;
++use std::time::Duration;
++
++pub struct RenderedPreview {
++    pub png: Vec<u8>,
++    pub age: Duration,
++    pub burst_version: (u64, usize),
++}
++
++pub async fn render_last_idr_burst_png(
++    _sink: &MediaSink,
++    _channel: u8,
++    _max_dimension: u32,
++) -> Result<RenderedPreview, String> {
++    Err("display preview not built in (media feature off)".to_string())
++}
+diff --git a/src/stub/v4l2_m2m.rs b/src/stub/v4l2_m2m.rs
+new file mode 100644
+index 0000000..c6e30c5
+--- /dev/null
++++ b/src/stub/v4l2_m2m.rs
+@@ -0,0 +1 @@
++//! No-op stand-in for `v4l2_m2m` when its cargo feature is off.
+-- 
+2.43.0
+

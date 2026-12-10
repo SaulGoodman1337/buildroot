@@ -1,0 +1,176 @@
+From d7fb8e51bd8faf222bde46b6922db4edcb0c7f04 Mon Sep 17 00:00:00 2001
+From: SaulGoodman1337 <4953452+SaulGoodman1337@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 09:49:45 +0000
+Subject: [PATCH 13/13] cargo feature web-ui (default on)
+
+The built-in web UI (static/index.html, pico.min.css, styles.css, the
+dashboard/overlay/SDR/display JS and the logo, about 450 KB) is embedded
+with include_str!/include_bytes! in every build.
+
+New cargo feature web-ui, in "default". Without it the pages and assets
+are not compiled in and "/" serves /usr/share/aa-proxy-rs/www/index.html
+if a board installs its own page, else a short note that lists the API.
+Every API route (/config, /config-data, /config-entry, /version,
+/restart, /reboot, /download, /ws, ...) stays registered, so companion
+apps and scripts keep working. static/config.json (the config schema) is
+still embedded, it is part of the API.
+
+Tested: cargo check with and without web-ui (alone and with the other
+features off).
+---
+ Cargo.toml |  8 +++++---
+ README.md  | 15 +++++++++++++++
+ src/web.rs | 39 +++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 59 insertions(+), 3 deletions(-)
+
+diff --git a/Cargo.toml b/Cargo.toml
+index 2d288ff..526418a 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -12,8 +12,8 @@ repository = 'https://github.com/manio/aa-proxy-rs'
+ default-run = "aa-proxy-rs"
+ 
+ [features]
+-default = ["wasm-scripting", "io-uring", "openssl-backend", "media", "overlay", "companion-bt"]
+-# The following three are on by default, so a plain `cargo build` keeps every function.
++default = ["wasm-scripting", "io-uring", "openssl-backend", "media", "overlay", "companion-bt", "web-ui"]
++# The following four are on by default, so a plain `cargo build` keeps every function.
+ # Builds that run aa-proxy-rs as a pure passthrough proxy (no MITM video work) can leave
+ # them out to save binary size and RAM; the disabled modules are replaced by no-op stubs
+ # from src/stub/, so the rest of the code needs no cfg gates.
+@@ -23,7 +23,9 @@ media = ["dep:rust_h264", "dep:png"]
+ overlay = ["dep:rusty_h264", "dep:rust_h264", "dep:fontdue"]
+ # Companion app channel over Bluetooth RFCOMM (REST tunnel, HMAC token).
+ companion-bt = []
+-
++# Built-in web UI (static/ pages and assets embedded in the binary). Without it the HTTP
++# API stays complete; "/" then serves /usr/share/aa-proxy-rs/www/index.html if present.
++web-ui = []
+ # Legacy openssl TLS backend (src/ssl_openssl.rs), for head units that only
+ # offer suites rustls cannot negotiate (e.g. TLS_RSA_WITH_AES_128_CBC_SHA).
+ # On by default. Build without it to drop the openssl dependency (rustls only).
+diff --git a/README.md b/README.md
+index 66fc885..c96f84a 100644
+--- a/README.md
++++ b/README.md
+@@ -587,6 +587,21 @@ There you’ll find all the necessary tools and instructions to generate custom
+ 
+ aa-proxy-rs has two TLS backends for MITM mode. rustls is always built. OpenSSL comes with the `openssl-backend` cargo feature, which is on by default and is only used with `tls_backend = "openssl"` (legacy head units). To build without OpenSSL, leave that feature out, e.g. `cargo build --release --no-default-features --features wasm-scripting`. Such a binary needs no OpenSSL libraries or development files, and `tls_backend = "openssl"` falls back to rustls with a warning in the log. On a static build with vendored OpenSSL this makes the binary about 3 MB smaller.
+ 
++### Optional parts (cargo features)
++Everything is built by default. Passthrough-only builds can drop parts they do not use with
++`--no-default-features` plus the features they want:
++
++| feature | contains |
++|---|---|
++| `media` | media taps, map/album art injection, display injection, SDR UI preview (`rust_h264`, `png`) |
++| `overlay` | video overlay engine, `/ws/overlay`, V4L2/CVI codecs (`rusty_h264`, `rust_h264`, `fontdue`) |
++| `companion-bt` | companion app channel over Bluetooth RFCOMM |
++| `web-ui` | built-in web pages; without it `/` serves `/usr/share/aa-proxy-rs/www/index.html` if present, the HTTP API stays complete |
++| `wasm-scripting`, `io-uring`, `openssl-backend` | see above |
++
++Disabled modules are replaced by no-op stand-ins from `src/stub/`, so their config keys stay
++valid but have no effect.
++
+ ## Stand-alone Usage
+ 
+ While the aa-proxy-rs binary is typically used as part of the prebuilt system image, it can also be run manually:
+diff --git a/src/web.rs b/src/web.rs
+index 2e92915..f9bfd6a 100644
+--- a/src/web.rs
++++ b/src/web.rs
+@@ -85,17 +85,31 @@ use tokio::sync::RwLock;
+ use tokio_util::io::ReaderStream;
+ use toml_edit::{value, DocumentMut};
+ 
++#[cfg(feature = "web-ui")]
+ const TEMPLATE: &str = include_str!("../static/index.html");
++#[cfg(feature = "web-ui")]
+ const PICO_CSS: &str = include_str!("../static/pico.min.css");
++#[cfg(feature = "web-ui")]
+ const STYLES_CSS: &str = include_str!("../static/styles.css");
++#[cfg(feature = "web-ui")]
+ const DASHBOARD_PAGES_JS: &str = include_str!("../static/dashboard-pages.js");
++#[cfg(feature = "web-ui")]
+ const OVERLAY_EDITOR_JS: &str = include_str!("../static/overlay-editor.js");
++#[cfg(feature = "web-ui")]
+ const OVERLAY_DYNAMIC_JS: &str = include_str!("../static/overlay-dynamic.js");
++#[cfg(feature = "web-ui")]
+ const WASM_STORE_JS: &str = include_str!("../static/wasm-store.js");
++#[cfg(feature = "web-ui")]
+ const SDR_PROFILES_WEB_JS: &str = include_str!("../static/sdr-profiles-web.js");
++#[cfg(feature = "web-ui")]
+ const SDR_INFO_WEB_JS: &str = include_str!("../static/sdr-info-web.js");
++#[cfg(feature = "web-ui")]
+ const DISPLAY_INJECTION_WEB_JS: &str = include_str!("../static/display-injection-web.js");
++#[cfg(feature = "web-ui")]
+ const LOGO_WEBP: &[u8] = include_bytes!("../static/aa-proxy-rs.webp");
++/// Without the `web-ui` feature, "/" serves this file if it exists (a board's own UI).
++#[cfg(not(feature = "web-ui"))]
++const EXTERNAL_UI_INDEX: &str = "/usr/share/aa-proxy-rs/www/index.html";
+ const AA_PROXY_RS_URL: &str = "https://github.com/aa-proxy/aa-proxy-rs";
+ const BUILDROOT_URL: &str = "https://github.com/aa-proxy/buildroot";
+ const CERT_SHA_FILENAME: &str = "cert-bundle.sha";
+@@ -293,6 +307,7 @@ pub fn app(state: Arc<AppState>) -> Router {
+     router.with_state(state)
+ }
+ 
++#[cfg_attr(not(feature = "web-ui"), allow(dead_code))]
+ fn linkify_git_info(git_date: &str, git_hash: &str) -> String {
+     // check if git_date is really a YYYYMMDD date
+     let is_date = git_date.len() == 8 && git_date.chars().all(|c| c.is_ascii_digit());
+@@ -543,6 +558,7 @@ async fn merged_config_json(state: &Arc<AppState>) -> ConfigJson {
+     cfg
+ }
+ 
++#[cfg(feature = "web-ui")]
+ async fn index(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+     let config_json = merged_config_json(&state).await;
+ 
+@@ -567,6 +583,23 @@ async fn index(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+     Html(html)
+ }
+ 
++/// "/" without the built-in web UI: the board's own page if installed, else a short
++/// pointer to the HTTP API (which is complete with or without the web UI).
++#[cfg(not(feature = "web-ui"))]
++async fn index(State(_state): State<Arc<AppState>>) -> impl IntoResponse {
++    match fs::read_to_string(EXTERNAL_UI_INDEX).await {
++        Ok(html) => Html(html),
++        Err(_) => Html(format!(
++            "<!doctype html><meta charset=utf-8><title>aa-proxy-rs</title>\
++             <p>aa-proxy-rs {} ({}) &ndash; built without the web UI.</p>\
++             <p>HTTP API: GET /config, /config-data, /version, /download; \
++             POST /config-entry, /restart, /reboot.</p>",
++            env!("BUILD_DATE"),
++            env!("GIT_HASH")
++        )),
++    }
++}
++
+ async fn map_album_art_upload_handler(
+     State(state): State<Arc<AppState>>,
+     headers: HeaderMap,
+@@ -2032,6 +2065,7 @@ fn image_version() -> Option<String> {
+         .filter(|l| !l.is_empty())
+ }
+ 
++#[cfg(feature = "web-ui")]
+ async fn logo_handler() -> impl IntoResponse {
+     Response::builder()
+         .status(StatusCode::OK)
+@@ -2041,6 +2075,11 @@ async fn logo_handler() -> impl IntoResponse {
+         .unwrap()
+ }
+ 
++#[cfg(not(feature = "web-ui"))]
++async fn logo_handler() -> impl IntoResponse {
++    StatusCode::NOT_FOUND
++}
++
+ // The companion edits the same live file that the encoder polls. This endpoint does
+ // not make assumptions about a particular device's overlay_text_path.
+ #[derive(Debug, Serialize)]
+-- 
+2.43.0
+
