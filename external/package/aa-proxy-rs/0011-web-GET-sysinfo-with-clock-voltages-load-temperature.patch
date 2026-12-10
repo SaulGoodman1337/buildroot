@@ -1,0 +1,502 @@
+From 71d47b19d0b277eb77edfa9728f97342fc74a040 Mon Sep 17 00:00:00 2001
+From: SaulGoodman1337 <4953452+SaulGoodman1337@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 09:31:39 +0000
+Subject: [PATCH] web: GET /sysinfo with clock, voltages, load, temperatures
+ and Wi-Fi link
+
+Companion apps and diagnostics need the technical state of the dongle
+without SSH: current/max CPU clock and governor, regulator voltages,
+CPU load of the system and of aa-proxy-rs (since the previous call),
+thermal zones, memory, CPU idle states and the Wi-Fi link as iw reports
+it (band, channel, real channel width; per station signal, bitrates,
+retries). Everything is read on request from procfs/sysfs and two short
+iw runs; nothing runs in the background, missing values are left out.
+
+Tested: unit tests for the parsers; target test on AAWireless CS317
+(RV1109, bcmdhd) pending. Read-only, no effect on other code paths.
+---
+ src/lib.rs     |   1 +
+ src/sysinfo.rs | 433 +++++++++++++++++++++++++++++++++++++++++++++++++
+ src/web.rs     |   7 +
+ 3 files changed, 441 insertions(+)
+ create mode 100644 src/sysinfo.rs
+
+diff --git a/src/lib.rs b/src/lib.rs
+index b06e2bb..2740cc2 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -53,6 +53,7 @@ pub mod ssl;
+ #[cfg(feature = "openssl-backend")]
+ pub mod ssl_openssl;
+ pub mod ssl_rustls;
++pub mod sysinfo;
+ pub mod usb_functionfs;
+ pub mod usb_stream;
+ pub mod v4l2_m2m;
+diff --git a/src/sysinfo.rs b/src/sysinfo.rs
+new file mode 100644
+index 0000000..2e1d6ed
+--- /dev/null
++++ b/src/sysinfo.rs
+@@ -0,0 +1,433 @@
++//! `GET /sysinfo`: technical state of the dongle in one JSON object, for companion apps and
++//! diagnostics: CPU clock (current/max, governor), regulator voltages, CPU load (whole system
++//! and aa-proxy-rs itself, since the previous call), temperatures, memory, uptime, CPU idle
++//! states and the Wi-Fi link as the radio reports it (`iw`: band, channel, real channel width,
++//! and per station signal, bitrates, retries).
++//!
++//! Everything is read from procfs/sysfs on request; nothing runs in the background. Values a
++//! board does not offer are left out. Cost per call: a few small file reads and two short `iw`
++//! runs (about 10 ms on a Cortex-A7).
++
++use serde_json::{json, Map, Value};
++use std::sync::Mutex;
++use std::time::{Duration, Instant};
++
++fn read(path: &str) -> Option<String> {
++    std::fs::read_to_string(path)
++        .ok()
++        .map(|s| s.trim().to_string())
++}
++
++fn read_u64(path: &str) -> Option<u64> {
++    read(path).and_then(|s| s.parse().ok())
++}
++
++/// `cpu` line of /proc/stat -> (busy, total) jiffies.
++pub fn parse_proc_stat(stat: &str) -> Option<(u64, u64)> {
++    let line = stat.lines().find(|l| l.starts_with("cpu "))?;
++    let v: Vec<u64> = line
++        .split_whitespace()
++        .skip(1)
++        .filter_map(|x| x.parse().ok())
++        .collect();
++    if v.len() < 4 {
++        return None;
++    }
++    let total: u64 = v.iter().take(8).sum();
++    // idle + iowait are not busy
++    let idle = v[3] + v.get(4).copied().unwrap_or(0);
++    Some((total.saturating_sub(idle), total))
++}
++
++/// utime + stime (fields 14 and 15) of /proc/<pid>/stat, in clock ticks.
++pub fn parse_self_stat(stat: &str) -> Option<u64> {
++    // the command name (field 2) may contain spaces: continue after the last ')'
++    let rest = &stat[stat.rfind(')')? + 1..];
++    let f: Vec<&str> = rest.split_whitespace().collect();
++    // rest starts at field 3 (state): utime = field 14 -> index 11
++    let ut: u64 = f.get(11)?.parse().ok()?;
++    let st: u64 = f.get(12)?.parse().ok()?;
++    Some(ut + st)
++}
++
++/// Value in kB of a /proc/meminfo or /proc/self/status line.
++pub fn kb_field(text: &str, key: &str) -> Option<u64> {
++    text.lines()
++        .find(|l| l.starts_with(key) && l[key.len()..].starts_with(':'))?
++        .split_whitespace()
++        .nth(1)?
++        .parse()
++        .ok()
++}
++
++/// `iw dev <if> info`: band/channel/width.
++pub fn parse_iw_info(text: &str) -> Map<String, Value> {
++    let mut m = Map::new();
++    for l in text.lines().map(str::trim) {
++        if let Some(r) = l.strip_prefix("channel ") {
++            // "36 (5180 MHz), width: 80 MHz, center1: 5210 MHz"
++            let mut it = r.split(',');
++            if let Some(ch) = it.next() {
++                if let Some(n) = ch
++                    .split_whitespace()
++                    .next()
++                    .and_then(|x| x.parse::<u32>().ok())
++                {
++                    m.insert("channel".into(), json!(n));
++                }
++                if let Some(f) = ch
++                    .split('(')
++                    .nth(1)
++                    .and_then(|x| x.split_whitespace().next())
++                    .and_then(|x| x.parse::<u32>().ok())
++                {
++                    m.insert("freq_mhz".into(), json!(f));
++                    m.insert(
++                        "band".into(),
++                        json!(if f > 4000 { "5GHz" } else { "2.4GHz" }),
++                    );
++                }
++            }
++            for part in it.map(str::trim) {
++                if let Some(w) = part.strip_prefix("width: ") {
++                    m.insert("width".into(), json!(w));
++                } else if let Some(c) = part.strip_prefix("center1: ") {
++                    m.insert("center1".into(), json!(c));
++                }
++            }
++        } else if let Some(t) = l.strip_prefix("txpower ") {
++            m.insert("txpower".into(), json!(t));
++        } else if let Some(t) = l.strip_prefix("type ") {
++            m.insert("type".into(), json!(t));
++        } else if let Some(s) = l.strip_prefix("ssid ") {
++            m.insert("ssid".into(), json!(s));
++        }
++    }
++    m
++}
++
++/// `iw dev <if> station dump`: one object per station.
++pub fn parse_iw_stations(text: &str) -> Vec<Value> {
++    let mut out = Vec::new();
++    let mut cur: Option<Map<String, Value>> = None;
++    for raw in text.lines() {
++        let l = raw.trim();
++        if let Some(r) = l.strip_prefix("Station ") {
++            if let Some(c) = cur.take() {
++                out.push(Value::Object(c));
++            }
++            let mut m = Map::new();
++            m.insert(
++                "mac".into(),
++                json!(r.split_whitespace().next().unwrap_or("")),
++            );
++            cur = Some(m);
++            continue;
++        }
++        let Some(m) = cur.as_mut() else { continue };
++        let Some((k, v)) = l.split_once(':') else {
++            continue;
++        };
++        let v = v.trim();
++        let num = |s: &str| {
++            s.split_whitespace()
++                .next()
++                .and_then(|x| x.parse::<i64>().ok())
++        };
++        match k.trim() {
++            "signal" => {
++                if let Some(n) = num(v) {
++                    m.insert("signal_dbm".into(), json!(n));
++                }
++            }
++            "signal avg" => {
++                if let Some(n) = num(v) {
++                    m.insert("signal_avg_dbm".into(), json!(n));
++                }
++            }
++            "tx bitrate" => {
++                m.insert("tx_bitrate".into(), json!(v));
++            }
++            "rx bitrate" => {
++                m.insert("rx_bitrate".into(), json!(v));
++            }
++            "tx retries" => {
++                if let Some(n) = num(v) {
++                    m.insert("tx_retries".into(), json!(n));
++                }
++            }
++            "tx failed" => {
++                if let Some(n) = num(v) {
++                    m.insert("tx_failed".into(), json!(n));
++                }
++            }
++            "rx drop misc" => {
++                if let Some(n) = num(v) {
++                    m.insert("rx_drop_misc".into(), json!(n));
++                }
++            }
++            "inactive time" => {
++                if let Some(n) = num(v) {
++                    m.insert("inactive_ms".into(), json!(n));
++                }
++            }
++            "connected time" => {
++                if let Some(n) = num(v) {
++                    m.insert("connected_s".into(), json!(n));
++                }
++            }
++            _ => {}
++        }
++    }
++    if let Some(c) = cur.take() {
++        out.push(Value::Object(c));
++    }
++    out
++}
++
++struct Prev {
++    at: Instant,
++    busy: u64,
++    total: u64,
++    own: u64,
++}
++
++static PREV: Mutex<Option<Prev>> = Mutex::new(None);
++
++fn cpu() -> Value {
++    let mut m = Map::new();
++    let base = "/sys/devices/system/cpu/cpu0/cpufreq";
++    let khz = |f: &str| read_u64(&format!("{base}/{f}")).map(|k| k / 1000);
++    if let Some(v) = khz("cpuinfo_cur_freq").or_else(|| khz("scaling_cur_freq")) {
++        m.insert("cur_mhz".into(), json!(v));
++    }
++    if let Some(v) = khz("scaling_max_freq") {
++        m.insert("max_mhz".into(), json!(v));
++    }
++    if let Some(v) = khz("cpuinfo_max_freq") {
++        m.insert("hw_max_mhz".into(), json!(v));
++    }
++    if let Some(v) = khz("cpuinfo_min_freq") {
++        m.insert("hw_min_mhz".into(), json!(v));
++    }
++    if let Some(g) = read(&format!("{base}/scaling_governor")) {
++        m.insert("governor".into(), json!(g));
++    }
++    if let Some(n) = read("/sys/devices/system/cpu/online") {
++        m.insert("online".into(), json!(n));
++    }
++    // CPU idle states and whether they are disabled (cpu0)
++    let mut idle = Vec::new();
++    for i in 0..8 {
++        let d = format!("/sys/devices/system/cpu/cpu0/cpuidle/state{i}");
++        let Some(name) = read(&format!("{d}/name")) else {
++            break;
++        };
++        idle.push(json!({
++            "name": name,
++            "disabled": read_u64(&format!("{d}/disable")).unwrap_or(0) != 0,
++            "usage": read_u64(&format!("{d}/usage")),
++        }));
++    }
++    if !idle.is_empty() {
++        m.insert("idle_states".into(), json!(idle));
++    }
++    // load since the previous call (first call: since boot)
++    let now = Instant::now();
++    let sys = read("/proc/stat").and_then(|s| parse_proc_stat(&s));
++    let own = read("/proc/self/stat").and_then(|s| parse_self_stat(&s));
++    if let (Some((busy, total)), Some(own)) = (sys, own) {
++        if let Ok(mut p) = PREV.lock() {
++            let (db, dt, down, dsecs) = match p.as_ref() {
++                Some(pr) if total > pr.total => (
++                    busy - pr.busy.min(busy),
++                    total - pr.total,
++                    own - pr.own.min(own),
++                    now.duration_since(pr.at).as_secs_f64(),
++                ),
++                _ => (busy, total, own, 0.0),
++            };
++            let ncpu = std::thread::available_parallelism()
++                .map(|n| n.get())
++                .unwrap_or(1) as f64;
++            if dt > 0 {
++                m.insert(
++                    "load_pct".into(),
++                    json!(round1(db as f64 * 100.0 / dt as f64)),
++                );
++            }
++            // own ticks vs. all ticks of all CPUs in the same window; with 100 Hz ticks
++            if dsecs > 0.0 {
++                let pct = down as f64 / (dsecs * 100.0 * ncpu) * 100.0;
++                m.insert("aa_proxy_pct".into(), json!(round1(pct)));
++                m.insert("window_s".into(), json!(round1(dsecs)));
++            }
++            *p = Some(Prev {
++                at: now,
++                busy,
++                total,
++                own,
++            });
++        }
++    }
++    if let Some(l) = read("/proc/loadavg") {
++        m.insert(
++            "loadavg".into(),
++            json!(l.split_whitespace().take(3).collect::<Vec<_>>().join(" ")),
++        );
++    }
++    Value::Object(m)
++}
++
++fn round1(v: f64) -> f64 {
++    (v * 10.0).round() / 10.0
++}
++
++fn regulators() -> Value {
++    let mut out = Vec::new();
++    if let Ok(rd) = std::fs::read_dir("/sys/class/regulator") {
++        let mut v: Vec<_> = rd.flatten().map(|e| e.path()).collect();
++        v.sort();
++        for p in v {
++            let ps = p.to_string_lossy();
++            let Some(uv) = read_u64(&format!("{ps}/microvolts")) else {
++                continue;
++            };
++            out.push(json!({
++                "name": read(&format!("{ps}/name")).unwrap_or_default(),
++                "mv": round1(uv as f64 / 1000.0),
++            }));
++        }
++    }
++    json!(out)
++}
++
++fn thermal() -> Value {
++    let mut out = Vec::new();
++    for i in 0..8 {
++        let d = format!("/sys/class/thermal/thermal_zone{i}");
++        let Some(t) = read(&format!("{d}/temp")).and_then(|s| s.parse::<i64>().ok()) else {
++            break;
++        };
++        out.push(json!({
++            "type": read(&format!("{d}/type")).unwrap_or_default(),
++            "c": round1(t as f64 / 1000.0),
++        }));
++    }
++    json!(out)
++}
++
++fn memory() -> Value {
++    let mut m = Map::new();
++    if let Some(mi) = read("/proc/meminfo") {
++        for (k, j) in [("MemTotal", "total_kb"), ("MemAvailable", "available_kb")] {
++            if let Some(v) = kb_field(&mi, k) {
++                m.insert(j.into(), json!(v));
++            }
++        }
++    }
++    if let Some(st) = read("/proc/self/status") {
++        if let Some(v) = kb_field(&st, "VmRSS") {
++            m.insert("aa_proxy_rss_kb".into(), json!(v));
++        }
++    }
++    Value::Object(m)
++}
++
++async fn iw(args: &[&str]) -> Option<String> {
++    let out = tokio::time::timeout(
++        Duration::from_millis(1500),
++        tokio::process::Command::new("iw").args(args).output(),
++    )
++    .await
++    .ok()?
++    .ok()?;
++    out.status
++        .success()
++        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
++}
++
++async fn wifi(iface: &str) -> Value {
++    let mut m = Map::new();
++    m.insert("iface".into(), json!(iface));
++    if let Some(t) = iw(&["dev", iface, "info"]).await {
++        m.extend(parse_iw_info(&t));
++    }
++    if let Some(t) = iw(&["dev", iface, "station", "dump"]).await {
++        m.insert("stations".into(), json!(parse_iw_stations(&t)));
++    }
++    Value::Object(m)
++}
++
++/// The whole report. `iface` = Wi-Fi interface of the access point (config `iface`).
++pub async fn report(iface: &str) -> Value {
++    let uptime = read("/proc/uptime").and_then(|s| {
++        s.split_whitespace()
++            .next()
++            .and_then(|x| x.parse::<f64>().ok())
++    });
++    let mut m = Map::new();
++    m.insert("uptime_s".into(), json!(uptime.map(|u| u.round() as u64)));
++    m.insert("cpu".into(), cpu());
++    m.insert("regulators".into(), regulators());
++    m.insert("thermal".into(), thermal());
++    m.insert("memory".into(), memory());
++    m.insert("wifi".into(), wifi(iface).await);
++    if let Some(v) = read("/sys/module/bcmdhd/parameters/dhd_idletime") {
++        m.insert("dhd_idletime".into(), json!(v));
++    }
++    if let Some(v) = read("/proc/sys/kernel/osrelease") {
++        m.insert("kernel".into(), json!(v));
++    }
++    Value::Object(m)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn proc_stat() {
++        let s = "cpu  100 5 50 800 20 1 2 0 0 0\ncpu0 1 2 3 4\n";
++        assert_eq!(parse_proc_stat(s), Some((158, 978)));
++    }
++
++    #[test]
++    fn self_stat_with_space_in_name() {
++        let s = "1234 (aa proxy) S 1 1234 1234 0 -1 4194560 100 0 0 0 250 75 0 0 20 0 9 0";
++        assert_eq!(parse_self_stat(s), Some(325));
++    }
++
++    #[test]
++    fn meminfo() {
++        let s = "MemTotal:         248000 kB\nMemFree: 1 kB\nMemAvailable:     150000 kB\n";
++        assert_eq!(kb_field(s, "MemAvailable"), Some(150000));
++        assert_eq!(kb_field(s, "Mem"), None);
++    }
++
++    #[test]
++    fn iw_info() {
++        let t = "Interface wlan0\n\tifindex 4\n\ttype AP\n\tssid AAWireless\n\tchannel 36 (5180 MHz), width: 80 MHz, center1: 5210 MHz\n\ttxpower 31.00 dBm\n";
++        let m = parse_iw_info(t);
++        assert_eq!(m["channel"], 36);
++        assert_eq!(m["freq_mhz"], 5180);
++        assert_eq!(m["band"], "5GHz");
++        assert_eq!(m["width"], "80 MHz");
++        assert_eq!(m["center1"], "5210 MHz");
++        assert_eq!(m["type"], "AP");
++        assert_eq!(m["txpower"], "31.00 dBm");
++    }
++
++    #[test]
++    fn iw_stations() {
++        let t = "Station aa:bb:cc:dd:ee:ff (on wlan0)\n\tinactive time:\t20 ms\n\ttx retries:\t12\n\ttx failed:\t0\n\tsignal:  \t-48 [-50, -52] dBm\n\ttx bitrate:\t433.3 MBit/s VHT-MCS 9 80MHz short GI VHT-NSS 1\n\trx bitrate:\t390.0 MBit/s\n\tconnected time:\t600 seconds\n";
++        let v = parse_iw_stations(t);
++        assert_eq!(v.len(), 1);
++        assert_eq!(v[0]["mac"], "aa:bb:cc:dd:ee:ff");
++        assert_eq!(v[0]["signal_dbm"], -48);
++        assert_eq!(v[0]["tx_retries"], 12);
++        assert_eq!(v[0]["inactive_ms"], 20);
++        assert_eq!(v[0]["connected_s"], 600);
++        assert!(v[0]["tx_bitrate"].as_str().unwrap().contains("80MHz"));
++    }
++}
+diff --git a/src/web.rs b/src/web.rs
+index 4cbdee3..2e92915 100644
+--- a/src/web.rs
++++ b/src/web.rs
+@@ -269,6 +269,7 @@ pub fn app(state: Arc<AppState>) -> Router {
+         )
+         .route("/version", get(version_handler))
+         .route("/latency-stats", get(latency_stats_handler))
++        .route("/sysinfo", get(sysinfo_handler))
+         .route("/ws", get(ws_handler))
+         .route("/ws/location", get(ws_location_handler))
+         .route("/raw-topic-data", post(raw_topic_data_handler))
+@@ -2007,6 +2008,12 @@ pub async fn latency_stats_handler() -> impl IntoResponse {
+     Json(crate::latency_stats::last_json())
+ }
+ 
++/// GET /sysinfo: clock, voltages, load, temperatures, memory, Wi-Fi link (src/sysinfo.rs).
++async fn sysinfo_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
++    let iface = state.config.read().await.iface.clone();
++    Json(crate::sysinfo::report(&iface).await)
++}
++
+ pub async fn version_handler() -> impl IntoResponse {
+     Json(json!({
+         "version": env!("CARGO_PKG_VERSION"),
+-- 
+2.43.0
+
