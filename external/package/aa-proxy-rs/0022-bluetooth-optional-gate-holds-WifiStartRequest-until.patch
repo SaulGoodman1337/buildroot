@@ -1,4 +1,4 @@
-From 8e682cdf12a1339a62f6b7e58c7a8ff0de16d99a Mon Sep 17 00:00:00 2001
+From 6d7d2ec290b2f3deffcdb17605e6238c646f67f1 Mon Sep 17 00:00:00 2001
 From: SaulGoodman1337 <4953452+SaulGoodman1337@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 09:51:53 +0000
 Subject: [PATCH] bluetooth: optional gate holds WifiStartRequest until the
@@ -15,11 +15,11 @@ Without the variables nothing changes.
  1 file changed, 46 insertions(+)
 
 diff --git a/src/bluetooth.rs b/src/bluetooth.rs
-index 97e607d..12f3309 100644
+index c63f74b..0652eab 100644
 --- a/src/bluetooth.rs
 +++ b/src/bluetooth.rs
-@@ -4633,6 +4633,50 @@ pub async fn init(
-     })
+@@ -4727,6 +4727,50 @@ async fn dongle_mode_nudge(adapter: &Adapter, addresses: &[Address]) {
+     }
  }
  
 +/// Optional boot-order gate: images that start the Wi-Fi AP in the background (in
@@ -69,7 +69,7 @@ index 97e607d..12f3309 100644
  fn aa_wireless_profile() -> Profile {
      Profile {
          uuid: AAWG_PROFILE_UUID,
-@@ -6398,6 +6442,8 @@ impl Bluetooth {
+@@ -6465,6 +6509,8 @@ impl Bluetooth {
          let mut stage = 1;
          let mut started;
  
