@@ -1,0 +1,8 @@
+#!/bin/sh
+# CS317: dnsmasq starts earlier now, as S41dnsmasq (fast boot, 10.12.2026).
+# This file replaces buildroot's S80dnsmasq, so it is not started twice;
+# stop/restart/reload are passed on to S41.
+case "$1" in
+  start|"") exit 0 ;;
+  *) exec /etc/init.d/S41dnsmasq "$@" ;;
+esac

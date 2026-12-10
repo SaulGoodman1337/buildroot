@@ -1,0 +1,83 @@
+From 8e682cdf12a1339a62f6b7e58c7a8ff0de16d99a Mon Sep 17 00:00:00 2001
+From: SaulGoodman1337 <4953452+SaulGoodman1337@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 09:51:53 +0000
+Subject: [PATCH] bluetooth: optional gate holds WifiStartRequest until the
+ Wi-Fi AP is up
+
+Images can start hostapd in the background, in parallel with Bluetooth
+and aa-proxy-rs, to shorten the boot. The phone joins the Wi-Fi right
+after the WifiStartRequest, so with AA_PROXY_AP_READY_FILE set the
+request waits (50 ms polling, at most 15 s) until the AP start script
+has created that file; AA_PROXY_AP_FAILED_FILE ends the wait early.
+Without the variables nothing changes.
+---
+ src/bluetooth.rs | 46 ++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 46 insertions(+)
+
+diff --git a/src/bluetooth.rs b/src/bluetooth.rs
+index 97e607d..12f3309 100644
+--- a/src/bluetooth.rs
++++ b/src/bluetooth.rs
+@@ -4633,6 +4633,50 @@ pub async fn init(
+     })
+ }
+ 
++/// Optional boot-order gate: images that start the Wi-Fi AP in the background (in
++/// parallel with Bluetooth and aa-proxy-rs) set AA_PROXY_AP_READY_FILE to a file the AP
++/// start script creates once hostapd is up (and AA_PROXY_AP_FAILED_FILE for a failed
++/// start). The phone joins the Wi-Fi right after the WifiStartRequest, so that request
++/// waits here until the AP is up, at most 15 s. Without the variable this returns at once.
++async fn wait_for_ap_ready() {
++    let ready = match std::env::var("AA_PROXY_AP_READY_FILE") {
++        Ok(p) if !p.trim().is_empty() => std::path::PathBuf::from(p.trim()),
++        _ => return,
++    };
++    let failed = std::env::var("AA_PROXY_AP_FAILED_FILE")
++        .ok()
++        .filter(|p| !p.trim().is_empty())
++        .map(|p| std::path::PathBuf::from(p.trim()));
++    if ready.exists() {
++        return;
++    }
++    let started = Instant::now();
++    info!(
++        "{} 🛜 Wi-Fi AP not up yet, holding WifiStartRequest until {} exists",
++        NAME,
++        ready.display()
++    );
++    while started.elapsed() < Duration::from_secs(15) {
++        if ready.exists() {
++            info!(
++                "{} 🛜 Wi-Fi AP up after {} ms, sending WifiStartRequest",
++                NAME,
++                started.elapsed().as_millis()
++            );
++            return;
++        }
++        if failed.as_ref().map(|f| f.exists()).unwrap_or(false) {
++            warn!("{} 🛜 Wi-Fi AP start failed, sending WifiStartRequest anyway", NAME);
++            return;
++        }
++        tokio::time::sleep(Duration::from_millis(50)).await;
++    }
++    warn!(
++        "{} 🛜 Wi-Fi AP still not up after 15 s, sending WifiStartRequest anyway",
++        NAME
++    );
++}
++
+ fn aa_wireless_profile() -> Profile {
+     Profile {
+         uuid: AAWG_PROFILE_UUID,
+@@ -6398,6 +6442,8 @@ impl Bluetooth {
+         let mut stage = 1;
+         let mut started;
+ 
++        wait_for_ap_ready().await;
++
+         info!("{} 📲 Sending parameters via bluetooth to phone...", NAME);
+         let mut start_req = WifiStartRequest::new();
+         info!(
+-- 
+2.43.0
+

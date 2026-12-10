@@ -1,5 +1,6 @@
 #!/bin/sh
-# CS317: latency tuning of the aa-proxy-rs config (runs before S93aa-proxy-rs).
+# CS317: latency tuning of the aa-proxy-rs config (runs before S45aa-proxy-rs;
+# S92 before 10.12.2026).
 # The config lives in the /etc overlay on /data, so a new image default would
 # never reach an existing config.toml. Each tuning version is applied ONCE
 # (marker in /data) and left alone afterwards, so every value can be changed

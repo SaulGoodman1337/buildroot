@@ -1,0 +1,45 @@
+#!/bin/sh
+#
+# Start aa-proxy-rs daemon
+# CS317: nice -10 (start-stop-daemon -N), so the proxy is not delayed behind
+# other user space (web UI, BT) when both cores are busy.
+# Fast boot (10.12.2026): starts as S45 right after Bluetooth and network
+# (was S93, after dropbear, dnsmasq and swupdate), while hostapd still comes
+# up in the background (interfaces.in). AA_PROXY_AP_READY_FILE makes
+# aa-proxy-rs hold the WifiStartRequest until the AP is up (patch 0022).
+# S44aa-proxy-tune (was S92) still runs right before it.
+export AA_PROXY_AP_READY_FILE=/run/ap-ready
+export AA_PROXY_AP_FAILED_FILE=/run/ap-failed
+#
+# For documentation and command line parameters go to:
+# https://github.com/manio/aa-proxy-rs
+
+DAEMON="aa-proxy-rs"
+PIDFILE="/var/run/$DAEMON.pid"
+AA_PROXY_RS_ARGS=""
+
+RETVAL=0
+
+case "$1" in
+	start)
+		printf "Starting $DAEMON: "
+		start-stop-daemon -S -b -q -m -N -10 -p "$PIDFILE" -x "/usr/bin/$DAEMON" -- $AA_PROXY_RS_ARGS
+		RETVAL=$?
+		[ $RETVAL = 0 ] && echo "OK" || echo "FAIL"
+		;;
+	stop)
+		printf "Stopping $DAEMON: "
+		start-stop-daemon -K -q -p "$PIDFILE"
+		RETVAL=$?
+		[ $RETVAL = 0 ] && echo "OK" || echo "FAIL"
+		;;
+	restart)
+		$0 stop
+		$0 start
+		;;
+	*)
+		echo "Usage: $0 {start|stop}"
+		;;
+esac
+
+exit $RETVAL

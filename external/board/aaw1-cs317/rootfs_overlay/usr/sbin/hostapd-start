@@ -16,6 +16,9 @@
 #     The cache is ignored when the generated options or the image differ from
 #     the ones it was made for (width changed in web UI/app, new firmware).
 #   - uptime stamps of every step to /run/bootdiag.ap (RAM, for bootdiag)
+#   - runs in the background (interfaces.in) and signals the result with
+#     /run/ap-ready or /run/ap-failed; aa-proxy-rs waits for it before it
+#     sends the Wi-Fi credentials to the phone (patch 0022)
 CONF=/var/run/hostapd.conf
 LOG=/var/log/hostapd
 CACHE=/data/.cs317-ap-width
@@ -70,6 +73,7 @@ remember() {
   [ "$(cat $CACHE 2>/dev/null)" = "$new" ] || echo "$new" > $CACHE
 }
 
+rm -f /run/ap-ready /run/ap-failed
 stamp "start"
 # driver country (bcmdhd config.txt ccode/regrev; CN/38 = built-in default) into syslog
 dmesg 2>/dev/null | grep -E 'Country code:|set country' | tail -n 2 | while IFS= read -r l; do logger -t hostapd-start "  dhd:$l"; done
@@ -89,6 +93,7 @@ if [ "${c%|*}" = "$GEN" ]; then
 fi
 
 if try $FIRST; then
+  touch /run/ap-ready
   stamp "AP up $FIRST MHz"
   logger -t hostapd-start "AP up with: ${opts:-20 MHz (no width options)} (start $FIRST MHz)"
   remember $FIRST
@@ -101,6 +106,7 @@ stop_ap
 if [ $FIRST = 80 ]; then
   to40
   if try 40; then
+    touch /run/ap-ready
     stamp "AP up 40 MHz"
     logger -t hostapd-start "AP up at 40 MHz: $(grep '^ht_capab=' $CONF)"
     remember 40
@@ -116,5 +122,5 @@ try 20
 rc=$?
 stamp "fallback 20 MHz rc=$rc"
 logger -t hostapd-start "fallback 20 MHz start rc=$rc"
-if [ $rc = 0 ]; then remember 20; else why; fi
+if [ $rc = 0 ]; then touch /run/ap-ready; remember 20; else touch /run/ap-failed; why; fi
 exit $rc

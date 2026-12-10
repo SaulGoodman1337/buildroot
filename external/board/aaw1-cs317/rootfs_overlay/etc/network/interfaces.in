@@ -14,7 +14,12 @@ iface wlan0 inet static
   address {{WLAN_SUBNET}}.1
   netmask 255.255.255.0
   pre-up aa-proxy-rs --generate-hostapd
-  pre-up /usr/sbin/hostapd-start
+  # fast boot (10.12.2026): the AP comes up in the background, the rest of the
+  # boot (aa-proxy-rs, Bluetooth, USB gadget) runs in parallel. hostapd-start
+  # creates /run/ap-ready (or /run/ap-failed); aa-proxy-rs holds the
+  # WifiStartRequest to the phone until then (patch 0022, AA_PROXY_AP_READY_FILE
+  # in S45aa-proxy-rs).
+  pre-up /bin/sh -c '/usr/sbin/hostapd-start </dev/null >/dev/null 2>&1 &'
   #post-up dnsmasq
   #pre-down killall -q dnsmasq
   post-down killall -q hostapd
