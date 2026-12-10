@@ -1,0 +1,34 @@
+# CS317 (MIB2 Golf 7 GTD): Daniel's aa-proxy-rs values. They win over the
+# upstream defaults (RULE Daniel 10.12.2026: his config values are the
+# defaults, never the upstream ones).
+# Used twice, one source:
+#  - at build time aa-proxy-rs.mk writes them into the image's
+#    /etc/aa-proxy-rs/config.toml (lower dir), so a config.toml that is
+#    missing on /data (fresh /data, deleted upper copy) still has them;
+#  - S44aa-proxy-tune v6 writes them ONCE into an existing config.toml on
+#    /data. Afterwards every value stays changeable in the web UI/app.
+# Format: one "key = value" per line, top-level keys only, TOML values.
+
+# USB to the MIB2: legacy USB mode breaks the connection ("Unable to connect.
+# Please check whether the mobile device supports Android Auto."), the radio
+# needs the accessory gadget only after ACCESSORY=START (Daniel 10.12. 21:02,
+# same fix as with the original aa-proxy at the start).
+legacy = false
+usb_gadget_require_accessory_start = true
+
+# Passthrough (no MITM) with the clear text side channel for the
+# AppConnect+ app <-> radio tunnel (patch 0001, topic mib2link).
+mitm = false
+plain_link = true
+
+# Latency package (tune v1-v4, measured 09./10.12.)
+usb_gadget_write_transfer_bytes = 16384
+usb_gadget_write_pipelined = true
+phone_tcp_quickack = true
+phone_keepawake_ms = 0
+bt_connect_attempt_timeout_secs = 6
+bt_connect_max_delay_secs = 2
+
+# Dongle mode (tune v5, Daniel 10.12. 11:02 "default machen"); pairing works
+# again with patch 0030 (default BlueZ pairing agent).
+dongle_mode = true

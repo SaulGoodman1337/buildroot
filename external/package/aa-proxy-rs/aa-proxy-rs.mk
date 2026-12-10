@@ -51,6 +51,20 @@ ifeq ($(findstring aaw1-cs317,$(CONFIG_DIR)),aaw1-cs317)
 # Also without media, overlay, companion-bt and the built-in web UI: the HTTP
 # API stays, "/" serves the board's own page (/usr/share/aa-proxy-rs/www).
 AA_PROXY_RS_CARGO_BUILD_OPTS += --no-default-features
+# Daniel's values instead of the upstream defaults in the image's config.toml
+# (one source with S44aa-proxy-tune v6: cs317-defaults.toml, "key = value").
+AA_PROXY_RS_CS317_DEFAULTS = $(BR2_EXTERNAL_AA_PROXY_OS_PATH)/board/aaw1-cs317/rootfs_overlay/usr/share/aa-proxy-rs/cs317-defaults.toml
+define AA_PROXY_RS_CS317_CONFIG_DEFAULTS
+    grep -E '^[a-z_]+[[:space:]]*=' $(AA_PROXY_RS_CS317_DEFAULTS) | while IFS= read -r line; do \
+        k=$${line%%[ =]*}; v=$$(echo "$${line#*=}" | sed -E 's/^[[:space:]]+//'); \
+        if grep -qE "^[[:space:]]*$$k[[:space:]]*=" $(TARGET_DIR)/etc/aa-proxy-rs/config.toml; then \
+            sed -i -E "s|^([[:space:]]*$$k[[:space:]]*=[[:space:]]*).*|\\1$$v|" $(TARGET_DIR)/etc/aa-proxy-rs/config.toml; \
+        else \
+            echo "$$k = $$v" >> $(TARGET_DIR)/etc/aa-proxy-rs/config.toml; \
+        fi; \
+    done
+endef
+AA_PROXY_RS_POST_INSTALL_TARGET_HOOKS += AA_PROXY_RS_CS317_CONFIG_DEFAULTS
 else ifeq ($(RUSTC_TARGET_NAME),arm-unknown-linux-gnueabihf)
 # disable wasm-scripting on armv6 (wasmtime doesn't support it)
 AA_PROXY_RS_CARGO_BUILD_OPTS += --no-default-features --features openssl-backend,$(AA_PROXY_RS_FULL_FEATURES)
