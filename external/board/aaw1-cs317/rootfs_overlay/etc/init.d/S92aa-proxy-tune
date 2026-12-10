@@ -16,6 +16,11 @@
 #   phone_tcp_quickack = true           immediate TCP ACKs to the phone, its sender
 #                                       does not wait for delayed ACKs (patch 0007)
 #   Measuring one change per drive: set the other ones back in the web UI/app.
+# v3 (10.12.2026): phone_keepawake_ms = 0
+#   Measured 10.12.: round trip radio<->phone median 6 ms, 8 ms on a quiet
+#   screen, without any keepawake ping (in dongle-2 the key had no effect,
+#   fixed in patch 0009). The phone's Wi-Fi does not doze during AA, the ping
+#   only costs air time and phone power. Stays switchable (web UI/app).
 #   If Android Auto stalls: usb_gadget_write_pipelined = false (web UI/app).
 #
 # Channel (every boot, /etc/cs317-kanal = dev | stabil, written by the image
@@ -52,6 +57,11 @@ case "$1" in
       set_key phone_tcp_quickack true
       touch /data/.cs317-tune-v2
       logger -t cs317-tune "v2: usb_gadget_write_pipelined=$(get_key usb_gadget_write_pipelined) phone_keepawake_ms=$(get_key phone_keepawake_ms) phone_tcp_quickack=$(get_key phone_tcp_quickack)"
+    fi
+    if [ ! -f /data/.cs317-tune-v3 ]; then
+      set_key phone_keepawake_ms 0
+      touch /data/.cs317-tune-v3
+      logger -t cs317-tune "v3: phone_keepawake_ms=$(get_key phone_keepawake_ms)"
     fi
     if [ "$KANAL" = stabil ]; then
       set_key latency_stats false
