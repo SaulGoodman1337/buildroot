@@ -64,6 +64,7 @@ run() {
     up=$(cut -d. -f1 /proc/uptime)
     PATH="$T/bin:$PATH" AB_HIST="$T/hist" AB_JSON="$T/ab.json" AB_WD="$T/wd" AB_CMDLINE="$T/cmdline" \
     AB_CONF="$T/config.toml" AB_SLOTDIR="$T/slots" AB_DEADLINE=$((up + ${DL:-30})) \
+    AB_EXTRA="${EXTRA:-$T/no-extra}" AB_FAILHOOK="${FAILHOOK:-$T/no-failhook}" AB_FAILHOOK_MAX="${FHMAX:-10}" AB_EXTRA_WHY="$T/extra.why" \
     REBOOTED="$T/rebooted" WGET_LOG="$T/wget.log" PIDOF_OUT="${PIDOF_OUT:-}" WGET_RC="${WGET_RC:-0}" \
     $SH "$AB"
 }
@@ -120,6 +121,43 @@ PIDOF_OUT=111 run 1
 [ -z "$(getenv ab_try)" ] && ok "fallback: ab_try cleared (logged once)" || bad "fallback: ab_try=$(getenv ab_try)"
 grep -q "Rueckfall: Slot 2" "$T/hist" && ok "fallback: history line" || bad "fallback: history"
 case "$(jget last)" in *Rueckfall*) ok "fallback: last event in ab.json" ;; *) bad "fallback: last=$(jget last)" ;; esac
+
+# 9) variant hook (mainline kernel): extra check fails -> reboot with its reason, fail hook runs
+cat > "$T/extra-bad" <<'S'
+#!/bin/sh
+echo "kein WLAN-AP (/run/ap-ready fehlt)"
+exit 1
+S
+cat > "$T/failhook" <<'S'
+#!/bin/sh
+echo "$*" > "${0%/*}/failhook.out"
+S
+chmod +x "$T/extra-bad" "$T/failhook"
+setenv bootpart=2 upgrade_available=1 bootcount=1 bootlimit=3 ab_try=2
+rm -f "$T/failhook.out"
+PIDOF_OUT=555 WGET_RC=0 EXTRA="$T/extra-bad" FAILHOOK="$T/failhook" DL=5 run 2
+[ -e "$T/rebooted" ] && [ "$(getenv upgrade_available)" = 1 ] && ok "extra fails: reboot, not confirmed" || bad "extra fails: confirmed or no reboot"
+grep -q "Zusatzpruefung: kein WLAN-AP" "$T/hist" && ok "extra fails: reason from hook logged" || bad "extra fails: $(tail -n 1 "$T/hist")"
+grep -q "kein WLAN-AP" "$T/failhook.out" 2>/dev/null && ok "extra fails: fail hook got the reason" || bad "extra fails: fail hook not run"
+
+# 10) variant hook: extra check ok -> confirmed as before
+printf '#!/bin/sh
+exit 0
+' > "$T/extra-good"; chmod +x "$T/extra-good"
+setenv bootpart=2 upgrade_available=1 bootcount=1 bootlimit=3 ab_try=2
+PIDOF_OUT=556 WGET_RC=0 EXTRA="$T/extra-good" run 2
+[ "$(getenv upgrade_available)" = 0 ] && [ ! -e "$T/rebooted" ] && ok "extra ok: confirmed" || bad "extra ok: $(getenv upgrade_available)"
+
+# 11) fail hook that hangs is cut off after AB_FAILHOOK_MAX s, reboot still happens
+printf '#!/bin/sh
+sleep 30
+' > "$T/failhook-slow"; chmod +x "$T/failhook-slow"
+setenv bootpart=2 upgrade_available=1 bootcount=1 bootlimit=3 ab_try=2
+t0=$(date +%s)
+PIDOF_OUT=557 WGET_RC=0 EXTRA="$T/extra-bad" FAILHOOK="$T/failhook-slow" FHMAX=1 DL=5 run 2
+t1=$(date +%s)
+[ -e "$T/rebooted" ] && [ $((t1 - t0)) -lt 20 ] && ok "slow fail hook: cut off, reboot after $((t1 - t0)) s" || bad "slow fail hook: $((t1 - t0)) s, rebooted=$([ -e "$T/rebooted" ] && echo y || echo n)"
+pkill -f "$T/failhook-slow" 2>/dev/null || true
 
 # 8) ab.json is valid JSON
 if command -v python3 >/dev/null 2>&1; then

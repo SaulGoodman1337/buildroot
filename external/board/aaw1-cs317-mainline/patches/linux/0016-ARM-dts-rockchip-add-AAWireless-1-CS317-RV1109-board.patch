@@ -1,0 +1,521 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SaulGoodman1337 <4953452+SaulGoodman1337@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 10:49:00 +0000
+Subject: [PATCH 16/16] ARM: dts: rockchip: add AAWireless 1 (CS317, RV1109)
+ board
+
+Wireless Android Auto adapter: RV1109 (2x Cortex-A7), eMMC, AP6255
+(BCM43455 Wi-Fi on SDIO with OOB interrupt, BCM4345C0 Bluetooth on
+UART0), USB 2.0 OTG as gadget towards the car.
+
+Pins, GPIOs, regulators and IO domains follow the vendor BSP tree
+(rv1109-cs317.dts, Linux 4.19). The 32 kHz LPO comes from clk_rtc32k
+through CLK_32K_IOE. CPU OPPs are capped at 950 mV, the vdd_arm
+maximum (the vendor table asked for 1000 mV, which made cpufreq reject
+every OPP); 1512 MHz runs at 800 mV on this board's chip bin.
+ramoops sits where the vendor kernel has it, so a failed boot's log can
+be read by whichever kernel boots next.
+---
+ arch/arm/boot/dts/rockchip/Makefile         |   1 +
+ arch/arm/boot/dts/rockchip/rv1109-cs317.dts | 480 ++++++++++++++++++++
+ 2 files changed, 481 insertions(+)
+ create mode 100644 arch/arm/boot/dts/rockchip/rv1109-cs317.dts
+
+diff --git a/arch/arm/boot/dts/rockchip/Makefile b/arch/arm/boot/dts/rockchip/Makefile
+index e9f9e0ac3..95b2fce11 100644
+--- a/arch/arm/boot/dts/rockchip/Makefile
++++ b/arch/arm/boot/dts/rockchip/Makefile
+@@ -3,6 +3,7 @@ dtb-$(CONFIG_ARCH_ROCKCHIP) += \
+ 	rv1103b-omega4-evb.dtb \
+ 	rv1108-elgin-r1.dtb \
+ 	rv1108-evb.dtb \
++	rv1109-cs317.dtb \
+ 	rv1109-relfor-saib.dtb \
+ 	rv1109-sonoff-ihost.dtb \
+ 	rv1126-alientek-dlrv1126.dtb \
+diff --git a/arch/arm/boot/dts/rockchip/rv1109-cs317.dts b/arch/arm/boot/dts/rockchip/rv1109-cs317.dts
+new file mode 100644
+index 000000000..8f8cc2b2e
+--- /dev/null
++++ b/arch/arm/boot/dts/rockchip/rv1109-cs317.dts
+@@ -0,0 +1,480 @@
++// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
++/*
++ * AAWireless 1 (board name CS317): RV1109 wireless Android Auto adapter.
++ * 2x Cortex-A7, eMMC, AP6255 module (BCM43455 Wi-Fi on SDIO, BCM4345C0
++ * Bluetooth on UART0), USB 2.0 OTG in peripheral mode towards the car.
++ *
++ * Derived pin for pin from the vendor BSP tree (rv1109-cs317.dts in
++ * cpebit/kernel f7f6605, Linux 4.19). Differences on purpose:
++ * - no camera/ISP/NPU/VPU/RGA/audio/display nodes,
++ * - no USB host port (the board has none on the outside),
++ * - SFC (SPI flash controller) stays off: the board has no SPI flash and
++ *   its pins share the eMMC pads,
++ * - CPU OPPs with an explicit 950 mV ceiling (= vdd_arm maximum) instead of
++ *   the BSP's 1000 mV that made every OPP fail there.
++ */
++
++/dts-v1/;
++
++#include "rv1109.dtsi"
++#include <dt-bindings/input/input.h>
++#include <dt-bindings/leds/common.h>
++
++/ {
++	model = "AAWireless 1";
++	compatible = "aawireless,cs317", "rockchip,rv1109";
++
++	aliases {
++		/* boot.cmd passes root=/dev/mmcblk0pN and fw_env.config uses
++		 * /dev/mmcblk0: the eMMC must stay mmc0 whatever probes first.
++		 */
++		mmc0 = &emmc;
++		mmc1 = &sdio;
++	};
++
++	chosen {
++		stdout-path = "serial2:1500000n8";
++	};
++
++	reserved-memory {
++		#address-cells = <1>;
++		#size-cells = <1>;
++		ranges;
++
++		/*
++		 * Same place and layout as the vendor kernel's ramoops: a log of
++		 * a failed boot of this kernel survives the warm reboot and can be
++		 * read under /sys/fs/pstore by whichever kernel boots next (also
++		 * the BSP one after the A/B fallback). No serial console needed.
++		 */
++		ramoops@8000000 {
++			compatible = "ramoops";
++			reg = <0x8000000 0x100000>;
++			record-size = <0x20000>;
++			console-size = <0x40000>;
++			ftrace-size = <0x00000>;
++			pmsg-size = <0x40000>;
++		};
++	};
++
++	gpio-keys {
++		compatible = "gpio-keys";
++		autorepeat;
++		pinctrl-names = "default";
++		pinctrl-0 = <&pwrbtn>;
++
++		key-f15 {
++			gpios = <&gpio3 RK_PD0 GPIO_ACTIVE_LOW>;
++			linux,code = <KEY_F15>;
++			label = "GPIO Key F15";
++			debounce-interval = <100>;
++		};
++
++		key-f16 {
++			gpios = <&gpio3 RK_PD1 GPIO_ACTIVE_LOW>;
++			linux,code = <KEY_F16>;
++			label = "GPIO Key F16";
++			debounce-interval = <100>;
++		};
++	};
++
++	/*
++	 * LED names are the ones aa-proxy-rs drives (led.rs: rgb-red,
++	 * rgb-green, rgb-blue). Until aa-proxy-rs takes them over, the blue
++	 * channel blinks a heartbeat: green + blinking blue = this kernel runs.
++	 */
++	gpio-leds {
++		compatible = "gpio-leds";
++
++		led-blue {
++			label = "blue";
++			gpios = <&gpio3 RK_PD5 GPIO_ACTIVE_HIGH>;
++			linux,default-trigger = "none";
++			default-state = "off";
++		};
++
++		led-green {
++			label = "green";
++			gpios = <&gpio3 RK_PD6 GPIO_ACTIVE_HIGH>;
++			linux,default-trigger = "none";
++			default-state = "off";
++		};
++
++		led-rgb-red {
++			label = "rgb-red";
++			gpios = <&gpio3 RK_PD2 GPIO_ACTIVE_LOW>;
++			linux,default-trigger = "none";
++			default-state = "off";
++		};
++
++		led-rgb-blue {
++			label = "rgb-blue";
++			gpios = <&gpio3 RK_PD3 GPIO_ACTIVE_LOW>;
++			linux,default-trigger = "heartbeat";
++		};
++
++		led-rgb-green {
++			label = "rgb-green";
++			gpios = <&gpio3 RK_PD4 GPIO_ACTIVE_LOW>;
++			linux,default-trigger = "default-on";
++			default-state = "on";
++		};
++	};
++
++	sdio_pwrseq: sdio-pwrseq {
++		compatible = "mmc-pwrseq-simple";
++		/* AP6255 LPO: 32.768 kHz on GPIO0_A2, needs CLK_32K_IOE */
++		clocks = <&pmucru CLK_32K_IOE>;
++		clock-names = "ext_clock";
++		pinctrl-names = "default";
++		pinctrl-0 = <&wifi_enable_h>;
++		/* GPIO1_D0 = WL_REG_ON */
++		reset-gpios = <&gpio1 RK_PD0 GPIO_ACTIVE_LOW>;
++		post-power-on-delay-ms = <50>;
++	};
++
++	vcc5v0_sys: regulator-vcc5v0-sys {
++		compatible = "regulator-fixed";
++		regulator-name = "vcc5v0_sys";
++		regulator-always-on;
++		regulator-boot-on;
++		regulator-min-microvolt = <5000000>;
++		regulator-max-microvolt = <5000000>;
++	};
++
++	vcc_io: vcc_3v3: regulator-vcc-io {
++		compatible = "regulator-fixed";
++		regulator-name = "vcc_io";
++		regulator-always-on;
++		regulator-boot-on;
++		regulator-min-microvolt = <3300000>;
++		regulator-max-microvolt = <3300000>;
++		vin-supply = <&vcc5v0_sys>;
++	};
++
++	vcc_1v8_codec: regulator-vcc-1v8-codec {
++		compatible = "regulator-fixed";
++		regulator-name = "vcc_1v8_codec";
++		regulator-always-on;
++		regulator-boot-on;
++		regulator-min-microvolt = <1800000>;
++		regulator-max-microvolt = <1800000>;
++		vin-supply = <&vcc5v0_sys>;
++	};
++
++	vccio_sdio: vcc_1v8: regulator-vcc-1v8 {
++		compatible = "regulator-fixed";
++		regulator-name = "vcc_1v8";
++		regulator-always-on;
++		regulator-boot-on;
++		regulator-min-microvolt = <1800000>;
++		regulator-max-microvolt = <1800000>;
++		vin-supply = <&vcc5v0_sys>;
++	};
++
++	/*
++	 * PWM regulators exactly as in the vendor tree (continuous mode,
++	 * inverted PWM, 650..950 mV). Never change min/max: the PWM duty is
++	 * mapped linearly between them, other limits shift every voltage.
++	 */
++	vdd_arm: regulator-vdd-arm {
++		compatible = "pwm-regulator";
++		pwms = <&pwm0 0 5000 1>;
++		regulator-name = "vdd_arm";
++		regulator-min-microvolt = <650000>;
++		regulator-max-microvolt = <950000>;
++		regulator-always-on;
++		regulator-boot-on;
++		regulator-settling-time-up-us = <250>;
++		pwm-supply = <&vcc5v0_sys>;
++	};
++
++	/* NPU/VEPU rail on PWM1: unused here, held at its boot value */
++	vdd_npu_vepu: regulator-vdd-npu-vepu {
++		compatible = "pwm-regulator";
++		pwms = <&pwm1 0 5000 1>;
++		regulator-name = "vdd_npu_vepu";
++		regulator-min-microvolt = <650000>;
++		regulator-max-microvolt = <950000>;
++		regulator-always-on;
++		regulator-boot-on;
++		regulator-settling-time-up-us = <250>;
++		pwm-supply = <&vcc5v0_sys>;
++	};
++
++	/*
++	 * CPU OPPs for this board's chip (PVTM bin L4, read by the vendor
++	 * kernel as pvtm-volt-sel=4). Target voltages are the vendor L4 values;
++	 * 1512 MHz runs at 800 mV, proven on this dongle since 04.12.2026
++	 * (uv800, vendor patch 0003). 1200..1416 MHz therefore get 800 mV as
++	 * well. The ceiling of every OPP is 950 mV = vdd_arm maximum.
++	 */
++	cpu_opp_table: opp-table-cpu {
++		compatible = "operating-points-v2";
++		opp-shared;
++
++		opp-408000000 {
++			opp-hz = /bits/ 64 <408000000>;
++			opp-microvolt = <725000 725000 950000>;
++			clock-latency-ns = <40000>;
++		};
++		opp-600000000 {
++			opp-hz = /bits/ 64 <600000000>;
++			opp-microvolt = <725000 725000 950000>;
++			clock-latency-ns = <40000>;
++		};
++		opp-816000000 {
++			opp-hz = /bits/ 64 <816000000>;
++			opp-microvolt = <725000 725000 950000>;
++			clock-latency-ns = <40000>;
++			opp-suspend;
++		};
++		opp-1008000000 {
++			opp-hz = /bits/ 64 <1008000000>;
++			opp-microvolt = <725000 725000 950000>;
++			clock-latency-ns = <40000>;
++		};
++		opp-1200000000 {
++			opp-hz = /bits/ 64 <1200000000>;
++			opp-microvolt = <800000 800000 950000>;
++			clock-latency-ns = <40000>;
++		};
++		opp-1296000000 {
++			opp-hz = /bits/ 64 <1296000000>;
++			opp-microvolt = <800000 800000 950000>;
++			clock-latency-ns = <40000>;
++		};
++		opp-1416000000 {
++			opp-hz = /bits/ 64 <1416000000>;
++			opp-microvolt = <800000 800000 950000>;
++			clock-latency-ns = <40000>;
++		};
++		opp-1512000000 {
++			opp-hz = /bits/ 64 <1512000000>;
++			opp-microvolt = <800000 800000 950000>;
++			clock-latency-ns = <40000>;
++		};
++	};
++};
++
++&cpu0 {
++	cpu-supply = <&vdd_arm>;
++	operating-points-v2 = <&cpu_opp_table>;
++	#cooling-cells = <2>;
++};
++
++&cpu1 {
++	cpu-supply = <&vdd_arm>;
++	operating-points-v2 = <&cpu_opp_table>;
++	#cooling-cells = <2>;
++};
++
++&cpu_thermal {
++	cooling-maps {
++		map0 {
++			trip = <&cpu_alert0>;
++			cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
++					 <&cpu1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
++		};
++	};
++};
++
++&tsadc {
++	status = "okay";
++};
++
++&emmc {
++	bus-width = <8>;
++	cap-mmc-highspeed;
++	mmc-hs200-1_8v;
++	non-removable;
++	no-sd;
++	no-sdio;
++	pinctrl-names = "default";
++	pinctrl-0 = <&emmc_clk &emmc_cmd &emmc_bus8>;
++	rockchip,default-sample-phase = <90>;
++	status = "okay";
++};
++
++&pinctrl {
++	pinctrl-names = "default";
++	/* 32.768 kHz clock out (GPIO0_A2 function 1) for the AP6255 LPO */
++	pinctrl-0 = <&rtc_32k>;
++
++	rtc {
++		rtc_32k: rtc-32k {
++			rockchip,pins = <0 RK_PA2 1 &pcfg_pull_none>;
++		};
++	};
++
++	sdio-pwrseq {
++		wifi_enable_h: wifi-enable-h {
++			rockchip,pins = <1 RK_PD0 RK_FUNC_GPIO &pcfg_pull_none>;
++		};
++	};
++
++	wireless-wlan {
++		wifi_wake_host: wifi-wake-host {
++			rockchip,pins = <1 RK_PD1 RK_FUNC_GPIO &pcfg_pull_up>;
++		};
++	};
++
++	bluetooth {
++		bt_reg_on: bt-reg-on {
++			rockchip,pins = <3 RK_PA5 RK_FUNC_GPIO &pcfg_pull_none>;
++		};
++	};
++
++	key {
++		pwrbtn: pwrbtn {
++			rockchip,pins =
++				<3 RK_PD0 RK_FUNC_GPIO &pcfg_pull_up>,
++				<3 RK_PD1 RK_FUNC_GPIO &pcfg_pull_up>;
++		};
++	};
++
++	pwm {
++		pwm0m0_pins_pull_down: pwm0m0-pins-pull-down {
++			rockchip,pins = <0 RK_PB6 3 &pcfg_pull_down>;
++		};
++
++		pwm1m0_pins_pull_down: pwm1m0-pins-pull-down {
++			rockchip,pins = <0 RK_PB7 3 &pcfg_pull_down>;
++		};
++	};
++};
++
++/*
++ * 32 kHz LPO: clk_rtc32k from the 24 MHz fractional divider, routed to the
++ * clk32k_out pin through CLK_32K_IOE (same as the vendor tree's
++ * wireless-bluetooth node did with its assigned-clocks).
++ */
++&pmucru {
++	assigned-clocks = <&pmucru CLK_RTC32K>, <&pmucru CLK_32K_IOE>;
++	assigned-clock-parents = <&pmucru CLK_OSC0_DIV32K>, <&pmucru CLK_RTC32K>;
++	assigned-clock-rates = <32768>, <0>;
++};
++
++&pmu_io_domains {
++	vccio1-supply = <&vcc_1v8_codec>;
++	vccio2-supply = <&vccio_sdio>;
++	vccio3-supply = <&vcc_1v8_codec>;
++	vccio4-supply = <&vcc_1v8_codec>;
++	vccio5-supply = <&vcc_3v3>;
++	vccio6-supply = <&vcc_1v8_codec>;
++	vccio7-supply = <&vcc_3v3>;
++	status = "okay";
++};
++
++&pwm0 {
++	pinctrl-names = "default";
++	pinctrl-0 = <&pwm0m0_pins_pull_down>;
++	status = "okay";
++};
++
++&pwm1 {
++	pinctrl-names = "default";
++	pinctrl-0 = <&pwm1m0_pins_pull_down>;
++	status = "okay";
++};
++
++&saradc {
++	vref-supply = <&vcc_1v8_codec>;
++	status = "okay";
++};
++
++/*
++ * AP6255 Wi-Fi. The vendor tree runs this bus at SDR104 200 MHz with
++ * tuning; keep that as the target. Out-of-band interrupt on GPIO1_D1
++ * (WIFI_WAKE_HOST) like the vendor bcmdhd setup.
++ */
++&sdio {
++	bus-width = <4>;
++	cap-sd-highspeed;
++	cap-sdio-irq;
++	keep-power-in-suspend;
++	max-frequency = <200000000>;
++	mmc-pwrseq = <&sdio_pwrseq>;
++	no-mmc;
++	no-sd;
++	non-removable;
++	pinctrl-names = "default";
++	pinctrl-0 = <&sdmmc1_clk &sdmmc1_cmd &sdmmc1_bus4>;
++	rockchip,default-sample-phase = <90>;
++	sd-uhs-sdr104;
++	vmmc-supply = <&vcc_3v3>;
++	#address-cells = <1>;
++	#size-cells = <0>;
++	status = "okay";
++
++	wifi: wifi@1 {
++		compatible = "brcm,bcm4329-fmac";
++		reg = <1>;
++		interrupt-parent = <&gpio1>;
++		interrupts = <RK_PD1 IRQ_TYPE_LEVEL_HIGH>;
++		interrupt-names = "host-wake";
++		pinctrl-names = "default";
++		pinctrl-0 = <&wifi_wake_host>;
++		/*
++		 * Country/regrev for the firmware's CLM. Replaces the vendor
++		 * image's config.txt (ccode=US regrev=0): without it the
++		 * firmware stays on its world/CN default and refuses 80 MHz.
++		 */
++		brcm,ccode-map = "US-US-0", "DE-US-0", "00-US-0";
++	};
++};
++
++/*
++ * BCM4345C0 Bluetooth on UART0 with hardware flow control, 1.5 Mbaud like
++ * the vendor brcm_patchram_plus setup. No host-wakeup GPIO on purpose:
++ * without it hci_bcm does not enable the controller's UART sleep mode
++ * (the board has no BT_WAKE line to wake the chip again), same as the
++ * vendor image, which ran without --enable_lpm.
++ */
++&uart0 {
++	pinctrl-names = "default";
++	pinctrl-0 = <&uart0_xfer &uart0_ctsn &uart0_rtsn>;
++	uart-has-rtscts;
++	status = "okay";
++
++	bluetooth {
++		compatible = "brcm,bcm4345c5";
++		clocks = <&pmucru CLK_32K_IOE>;
++		clock-names = "lpo";
++		max-speed = <1500000>;
++		pinctrl-names = "default";
++		pinctrl-0 = <&bt_reg_on>;
++		/* GPIO3_A5 = BT_REG_ON */
++		shutdown-gpios = <&gpio3 RK_PA5 GPIO_ACTIVE_HIGH>;
++	};
++};
++
++/* Debug console ttyS2, 1.5 Mbaud (pads on the board, not wired outside) */
++&uart2 {
++	pinctrl-names = "default";
++	pinctrl-0 = <&uart2m1_xfer>;
++	status = "okay";
++};
++
++/* USB OTG towards the car: always a gadget, VBUS always comes from the car */
++&u2phy0 {
++	status = "okay";
++};
++
++&u2phy0_otg {
++	status = "okay";
++};
++
++/* Host PHY kept on (no port): it is the source of the USB480M clock */
++&u2phy1 {
++	status = "okay";
++};
++
++&usb_otg {
++	dr_mode = "peripheral";
++	status = "okay";
++};
++
++&wdt {
++	status = "okay";
++};

@@ -1,0 +1,109 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SaulGoodman1337 <4953452+SaulGoodman1337@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 10:30:04 +0000
+Subject: [PATCH 13/16] clk: rockchip: rv1126: add CLK_32K_IOE (32 kHz output
+ mux in the PMUGRF)
+
+The RV1126/RV1109 can put a 32.768 kHz clock on GPIO0_A2 (clk32k_out).
+Boards with an AP6255/AP625x Wi-Fi+BT module use it as the module's LPO
+(sleep clock). The source is selected by bit 0 of PMUGRF_SOC_CON0
+(0 = xin32k pin, 1 = clk_rtc32k), which mainline does not model, so
+mmc-pwrseq and hci_bcm had no way to request it.
+
+Register it as a GRF mux on the PMU GRF with the same clock id the
+Rockchip BSP uses (27). The branch is registered only after the PMUGRF
+regmap was found: rockchip_clk_register_branches() falls back to the
+provider's own GRF (the system GRF here) when no auxiliary GRF matches,
+which would hit an unrelated register at the same offset.
+
+Board DT usage (AAWireless CS317):
+  assigned-clocks = <&pmucru CLK_RTC32K>, <&pmucru CLK_32K_IOE>;
+  assigned-clock-parents = <&pmucru CLK_OSC0_DIV32K>, <&pmucru CLK_RTC32K>;
+  assigned-clock-rates = <32768>, <0>;
+---
+ drivers/clk/rockchip/clk-rv1126.c             | 24 +++++++++++++++++++
+ .../dt-bindings/clock/rockchip,rv1126-cru.h   |  1 +
+ 2 files changed, 25 insertions(+)
+
+diff --git a/drivers/clk/rockchip/clk-rv1126.c b/drivers/clk/rockchip/clk-rv1126.c
+index 15e7bfe84..7e1192634 100644
+--- a/drivers/clk/rockchip/clk-rv1126.c
++++ b/drivers/clk/rockchip/clk-rv1126.c
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include <linux/clk-provider.h>
++#include <linux/mfd/syscon.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/of_address.h>
+@@ -16,6 +17,7 @@
+ #define RV1126_GMAC_CON			0x460
+ #define RV1126_GRF_IOFUNC_CON1		0x10264
+ #define RV1126_GRF_SOC_STATUS0		0x10
++#define RV1126_PMUGRF_SOC_CON0		0x100
+ 
+ #define RV1126_FRAC_MAX_PRATE		1200000000
+ #define RV1126_CSIOUT_FRAC_MAX_PRATE	300000000
+@@ -149,6 +151,7 @@ PNAME(mux_gpll_usb480m_cpll_xin24m_p)	= { "gpll", "usb480m", "cpll", "xin24m" };
+ PNAME(mux_uart1_p)			= { "sclk_uart1_div", "sclk_uart1_fracdiv", "xin24m" };
+ PNAME(mux_xin24m_gpll_p)		= { "xin24m", "gpll" };
+ PNAME(mux_gpll_xin24m_p)		= { "gpll", "xin24m" };
++PNAME(mux_clk_32k_ioe_p)		= { "xin32k", "clk_rtc32k" };
+ PNAME(mux_xin24m_32k_p)			= { "xin24m", "clk_rtc32k" };
+ PNAME(mux_usbphy_otg_ref_p)		= { "clk_ref12m", "xin_osc0_div2_usbphyref_otg" };
+ PNAME(mux_usbphy_host_ref_p)		= { "clk_ref12m", "xin_osc0_div2_usbphyref_host" };
+@@ -264,6 +267,18 @@ static struct rockchip_clk_branch rv1126_dclk_vop_fracmux __initdata =
+ 	MUX(DCLK_VOP_MUX, "dclk_vop_mux", mux_dclk_vop_p, CLK_SET_RATE_PARENT,
+ 	    RV1126_CLKSEL_CON(47), 10, 2, MFLAGS);
+ 
++/*
++ * 32.768 kHz output on GPIO0_A2 (clk32k_out), the LPO/sleep clock of SDIO/UART
++ * Wi-Fi+BT modules such as the AP6255. The mux sits in the PMUGRF, bit 0 of
++ * PMUGRF_SOC_CON0: 0 = xin32k pin, 1 = clk_rtc32k. Kept apart from the other
++ * PMU branches: it is only registered once the PMUGRF regmap was found, so a
++ * failed lookup can never make it write the same offset in the system GRF.
++ */
++static struct rockchip_clk_branch rv1126_clk_pmugrf_branches[] __initdata = {
++	MUXGRF(CLK_32K_IOE, "clk_32k_ioe", mux_clk_32k_ioe_p, 0,
++			RV1126_PMUGRF_SOC_CON0, 0, 1, MFLAGS, grf_type_pmu0),
++};
++
+ static struct rockchip_clk_branch rv1126_clk_pmu_branches[] __initdata = {
+ 	/*
+ 	 * Clock-Architecture Diagram 2
+@@ -1081,6 +1096,7 @@ static const char *const rv1126_cru_critical_clocks[] __initconst = {
+ static void __init rv1126_pmu_clk_init(struct device_node *np)
+ {
+ 	struct rockchip_clk_provider *ctx;
++	struct regmap *pmugrf;
+ 	void __iomem *reg_base;
+ 
+ 	reg_base = of_iomap(np, 0);
+@@ -1102,6 +1118,14 @@ static void __init rv1126_pmu_clk_init(struct device_node *np)
+ 	rockchip_clk_register_branches(ctx, rv1126_clk_pmu_branches,
+ 				       ARRAY_SIZE(rv1126_clk_pmu_branches));
+ 
++	pmugrf = syscon_regmap_lookup_by_compatible("rockchip,rv1126-pmugrf");
++	if (IS_ERR(pmugrf)) {
++		pr_warn("%s: no pmugrf, clk_32k_ioe not registered\n", __func__);
++	} else if (!rockchip_clk_add_grf(ctx, pmugrf, grf_type_pmu0)) {
++		rockchip_clk_register_branches(ctx, rv1126_clk_pmugrf_branches,
++					       ARRAY_SIZE(rv1126_clk_pmugrf_branches));
++	}
++
+ 	rockchip_register_softrst(np, 2, reg_base + RV1126_PMU_SOFTRST_CON(0),
+ 				  ROCKCHIP_SOFTRST_HIWORD_MASK);
+ 
+diff --git a/include/dt-bindings/clock/rockchip,rv1126-cru.h b/include/dt-bindings/clock/rockchip,rv1126-cru.h
+index e89a3a5a4..3df1f27b7 100644
+--- a/include/dt-bindings/clock/rockchip,rv1126-cru.h
++++ b/include/dt-bindings/clock/rockchip,rv1126-cru.h
+@@ -38,6 +38,7 @@
+ #define CLK_USBPHY_HOST_REF	24
+ #define CLK_REF24M		25
+ #define CLK_MIPIDSIPHY_REF	26
++#define CLK_32K_IOE		27
+ 
+ /* pclk */
+ #define PCLK_PDPMU		30

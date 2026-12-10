@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Daniel Golle <daniel@makrotopia.org>
+Date: Thu, 10 Dec 2026 10:26:03 +0000
+Subject: [PATCH 03/16] dt-bindings: phy: rockchip,inno-usb2phy: add rv1126
+
+Taken from OpenWrt target/linux/rockchip/patches-6.18/170-03-dt-bindings-phy-rockchip-inno-usb2phy-add-rv1126.patch (openwrt a16b5d8), rebased onto Linux 7.3.8.
+---
+ .../bindings/phy/rockchip,inno-usb2phy.yaml   | 23 ++++++++++++++++++-
+ 1 file changed, 22 insertions(+), 1 deletion(-)
+
+diff --git a/Documentation/devicetree/bindings/phy/rockchip,inno-usb2phy.yaml b/Documentation/devicetree/bindings/phy/rockchip,inno-usb2phy.yaml
+index f50fc69fb..0142bab3a 100644
+--- a/Documentation/devicetree/bindings/phy/rockchip,inno-usb2phy.yaml
++++ b/Documentation/devicetree/bindings/phy/rockchip,inno-usb2phy.yaml
+@@ -26,6 +26,7 @@ properties:
+       - rockchip,rk3576-usb2phy
+       - rockchip,rk3588-usb2phy
+       - rockchip,rv1108-usb2phy
++      - rockchip,rv1126-usb2phy
+ 
+   reg:
+     maxItems: 1
+@@ -86,7 +87,8 @@ properties:
+     description:
+       Phandle to the syscon managing the 'usb general register files'.
+       When set the driver will request its phandle as one companion-grf
+-      for some special SoCs (e.g rv1108).
++      for some special SoCs (e.g rv1108). On rv1126 it points to the general
++      register files holding the phy registers.
+ 
+   host-port:
+     type: object
+@@ -253,6 +255,25 @@ allOf:
+         clock-names:
+           minItems: 3
+ 
++  - if:
++      properties:
++        compatible:
++          contains:
++            enum:
++              - rockchip,rv1126-usb2phy
++    then:
++      properties:
++        clocks:
++          minItems: 2
++          maxItems: 2
++        clock-names:
++          items:
++            - const: phyclk
++            - const: pclk
++
++      required:
++        - rockchip,usbgrf
++
+ additionalProperties: false
+ 
+ examples:

@@ -1,0 +1,77 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SaulGoodman1337 <4953452+SaulGoodman1337@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 10:49:00 +0000
+Subject: [PATCH 15/16] Bluetooth: hci_bcm: add bcm_bdaddr module parameter
+
+Some boards carry the Bluetooth device address only in the bootloader
+environment (Rockchip boards with an AP625x module keep it as ethaddr in
+the U-Boot env, the vendor userspace passes it to brcm_patchram_plus
+--bd_addr). The DT "local-bd-address" path needs the bootloader to patch
+the FDT, which those boot scripts cannot do.
+
+Add hci_uart.bcm_bdaddr=xx:xx:xx:xx:xx:xx. When set, it is stored as the
+public address and USE_BDADDR_PROPERTY is set, so hci_dev_setup_sync()
+programs it through btbcm_set_bdaddr() right after setup. This keeps the
+address identical to the vendor image, so pairings survive switching
+between the two kernels.
+---
+ drivers/bluetooth/hci_bcm.c | 32 ++++++++++++++++++++++++++++++++
+ 1 file changed, 32 insertions(+)
+
+diff --git a/drivers/bluetooth/hci_bcm.c b/drivers/bluetooth/hci_bcm.c
+index 9a103db7e..22ecdf56f 100644
+--- a/drivers/bluetooth/hci_bcm.c
++++ b/drivers/bluetooth/hci_bcm.c
+@@ -26,6 +26,8 @@
+ #include <linux/dmi.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/serdev.h>
++#include <linux/hex.h>
++#include <linux/if_ether.h>
+ 
+ #include <net/bluetooth/bluetooth.h>
+ #include <net/bluetooth/hci_core.h>
+@@ -167,6 +169,17 @@ static int irq_polarity = -1;
+ module_param(irq_polarity, int, 0444);
+ MODULE_PARM_DESC(irq_polarity, "IRQ polarity 0: active-high 1: active-low");
+ 
++/*
++ * BD address to program after the patchram download, "xx:xx:xx:xx:xx:xx" in
++ * the usual display order. For boards whose controller has no address of its
++ * own (or a shared default one) and whose bootloader cannot fill in a
++ * "local-bd-address" DT property, e.g. one derived from the bootloader's
++ * ethaddr: hci_uart.bcm_bdaddr=${ethaddr}.
++ */
++static char *bcm_bdaddr;
++module_param(bcm_bdaddr, charp, 0444);
++MODULE_PARM_DESC(bcm_bdaddr, "BD address to set after firmware load (xx:xx:xx:xx:xx:xx)");
++
+ static inline void host_set_baudrate(struct hci_uart *hu, unsigned int speed)
+ {
+ 	if (hu->serdev)
+@@ -646,6 +659,25 @@ static int bcm_setup(struct hci_uart *hu)
+ 	if (hci_test_quirk(hu->hdev, HCI_QUIRK_INVALID_BDADDR))
+ 		hci_set_quirk(hu->hdev, HCI_QUIRK_USE_BDADDR_PROPERTY);
+ 
++	/* Address from the module parameter wins over the controller's own:
++	 * hci_dev_setup_sync() programs public_addr through set_bdaddr()
++	 * right after this setup callback when USE_BDADDR_PROPERTY is set.
++	 */
++	if (bcm_bdaddr && *bcm_bdaddr) {
++		u8 mac[ETH_ALEN];
++		int i;
++
++		if (mac_pton(bcm_bdaddr, mac)) {
++			for (i = 0; i < ETH_ALEN; i++)
++				hu->hdev->public_addr.b[i] = mac[ETH_ALEN - 1 - i];
++			hci_set_quirk(hu->hdev, HCI_QUIRK_USE_BDADDR_PROPERTY);
++			bt_dev_info(hu->hdev, "BCM: using BD address %pMR from bcm_bdaddr",
++				    &hu->hdev->public_addr);
++		} else {
++			bt_dev_warn(hu->hdev, "BCM: invalid bcm_bdaddr '%s'", bcm_bdaddr);
++		}
++	}
++
+ 	if (!bcm_request_irq(bcm))
+ 		err = bcm_setup_sleep(hu);
+ 

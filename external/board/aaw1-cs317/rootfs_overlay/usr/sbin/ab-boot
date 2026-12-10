@@ -39,6 +39,18 @@ JSON=${AB_JSON:-/run/ab.json}
 WD=${AB_WD:-/dev/watchdog}
 CMDLINE=${AB_CMDLINE:-/proc/cmdline}
 CONF=${AB_CONF:-/etc/aa-proxy-rs/config.toml}
+# Optional board/variant hooks (absent on the BSP image -> behaviour unchanged):
+#  EXTRA: extra condition for a trial start, run after aa-proxy-rs passed its
+#         checks; exit 0 = ok, otherwise its first output line is the reason.
+#         The mainline-kernel variant uses it to also require the Wi-Fi AP, the
+#         USB gadget controller and hci0: aa-proxy-rs answers /version even
+#         when the new kernel's Wi-Fi driver failed, and a confirmed slot
+#         without Wi-Fi could not be reflashed any more.
+#  FAILHOOK: run with the reason before the reboot of a failed trial start
+#         (mainline: diagnostics into the RAM-backed pstore, no eMMC write).
+EXTRA=${AB_EXTRA:-/usr/libexec/ab-boot-check}
+FAILHOOK=${AB_FAILHOOK:-/usr/libexec/ab-boot-fail}
+EXTRA_WHY=${AB_EXTRA_WHY:-/run/ab-extra.why}
 
 up() { read -r u _ < /proc/uptime; echo "${u%%.*}"; }
 env_get() { fw_printenv -n "$1" 2>/dev/null; }
@@ -119,10 +131,32 @@ proxy_ok() {
     [ -n "$pid" ] || { LASTPID=""; return 1; }
     [ "$pid" = "$LASTPID" ] || { LASTPID=$pid; return 1; }
     port=$(web_port)
-    [ -n "$port" ] || return 0
-    command -v wget >/dev/null 2>&1 || return 0
-    # shellcheck disable=SC2086
-    wget -q $WGET_T -O /dev/null "http://127.0.0.1:$port/version" 2>/dev/null
+    if [ -n "$port" ] && command -v wget >/dev/null 2>&1; then
+        # shellcheck disable=SC2086
+        wget -q $WGET_T -O /dev/null "http://127.0.0.1:$port/version" 2>/dev/null || return 1
+    fi
+    extra_ok
+}
+
+extra_ok() {
+    [ -x "$EXTRA" ] || return 0
+    "$EXTRA" > "$EXTRA_WHY" 2>&1
+}
+
+# The fail hook runs while the watchdog is no longer fed (dw_wdt resets after
+# roughly 25 s), so it gets at most AB_FAILHOOK_MAX s (default 10) and is
+# killed after that; sync and reboot -f must still run before the reset.
+run_failhook() {
+    [ -x "$FAILHOOK" ] || return 0
+    "$FAILHOOK" "$1" </dev/null >/dev/null 2>&1 &
+    hp=$!
+    i=0
+    while kill -0 "$hp" 2>/dev/null && [ $i -lt "${AB_FAILHOOK_MAX:-10}" ]; do
+        sleep 1
+        i=$((i + 1))
+    done
+    kill "$hp" 2>/dev/null
+    return 0
 }
 
 RESULT=""
@@ -177,13 +211,16 @@ trial() {
         fi
         return 0
     fi
-    if pidof aa-proxy-rs >/dev/null 2>&1; then
-        why="aa-proxy-rs antwortet nicht auf /version"
-    else
+    if ! pidof aa-proxy-rs >/dev/null 2>&1; then
         why="aa-proxy-rs laeuft nicht"
+    elif [ -x "$EXTRA" ] && ! extra_ok; then
+        why="Zusatzpruefung: $(head -n 1 "$EXTRA_WHY" 2>/dev/null)"
+    else
+        why="aa-proxy-rs antwortet nicht auf /version"
     fi
     log "Probestart Slot $act fehlgeschlagen: $why; Neustart (bootcount=$(env_get bootcount)/$(env_get bootlimit))"
     write_json failed "$why, Neustart"
+    run_failhook "$why"
     sync
     # the watchdog is no longer fed: if reboot hangs, it resets the board
     reboot -f

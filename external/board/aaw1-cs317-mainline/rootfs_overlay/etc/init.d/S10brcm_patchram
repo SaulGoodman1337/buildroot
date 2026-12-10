@@ -1,0 +1,34 @@
+#!/bin/sh
+# Mainline kernel variant: Wi-Fi = brcmfmac, Bluetooth = hci_bcm (serdev on
+# ttyS0, loads brcm/BCM4345C0.hcd itself). Replaces the rkwifibt script of the
+# same name (bcmdhd + brcm_patchram_plus) in this image. Both drivers are
+# modules on purpose: built in they would probe before the rootfs is mounted
+# and could not load their firmware files.
+#  - brcmfmac idletime=0: SDIO bus never goes to sleep between frames, the
+#    counterpart of bcmdhd.dhd_idletime=0 of the BSP image (own kernel patch).
+#    BRCMF_IDLETIME in /etc/default/cs317-tune overrides it.
+#  - hci_uart bcm_bdaddr: BD address from the U-Boot env (ethaddr), exactly what
+#    the BSP image passes to brcm_patchram_plus --bd_addr, so phone pairings
+#    stay valid when switching between the two kernels (own kernel patch).
+[ -r /etc/default/cs317-tune ] && . /etc/default/cs317-tune
+case "$1" in
+  start|"")
+    modprobe brcmfmac idletime="${BRCMF_IDLETIME:-0}" || logger -t cs317-wifi "modprobe brcmfmac fehlgeschlagen"
+    BDADDR="$(fw_printenv -n ethaddr 2>/dev/null)"
+    [ -n "$BDADDR" ] || logger -t cs317-bt "kein ethaddr im U-Boot-Env, BT-Adresse = Chip-Vorgabe"
+    modprobe hci_uart ${BDADDR:+bcm_bdaddr=$BDADDR} || logger -t cs317-bt "modprobe hci_uart fehlgeschlagen"
+    # the rest of the boot (hostapd-start, aa-proxy-rs) expects wlan0 like
+    # with bcmdhd: wait for the async firmware load, 100 ms steps, 15 s max
+    for _ in $(seq 1 150); do
+      [ -d /sys/class/net/wlan0 ] && break
+      usleep 100000 2>/dev/null || sleep 1
+    done
+    rfkill unblock wlan 2>/dev/null
+    rfkill unblock bluetooth 2>/dev/null
+    logger -t cs317-wifi "brcmfmac idletime=$(cat /sys/module/brcmfmac/parameters/idletime 2>/dev/null) wlan0=$([ -d /sys/class/net/wlan0 ] && echo ja || echo nein) hci0=$([ -e /sys/class/bluetooth/hci0 ] && echo ja || echo nein)"
+    ;;
+  stop)
+    rfkill block bluetooth 2>/dev/null
+    ;;
+esac
+exit 0

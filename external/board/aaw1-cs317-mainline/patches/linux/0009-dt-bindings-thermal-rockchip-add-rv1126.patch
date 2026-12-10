@@ -1,0 +1,69 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Daniel Golle <daniel@makrotopia.org>
+Date: Thu, 10 Dec 2026 10:26:06 +0000
+Subject: [PATCH 09/16] dt-bindings: thermal: rockchip: add rv1126
+
+Taken from OpenWrt target/linux/rockchip/patches-6.18/171-02-dt-bindings-thermal-rockchip-add-rv1126.patch (openwrt a16b5d8), rebased onto Linux 7.3.8.
+---
+ .../bindings/thermal/rockchip-thermal.yaml    | 23 ++++++++++++++++++-
+ 1 file changed, 22 insertions(+), 1 deletion(-)
+
+diff --git a/Documentation/devicetree/bindings/thermal/rockchip-thermal.yaml b/Documentation/devicetree/bindings/thermal/rockchip-thermal.yaml
+index 9fa5c4c49..ca0c8a2b0 100644
+--- a/Documentation/devicetree/bindings/thermal/rockchip-thermal.yaml
++++ b/Documentation/devicetree/bindings/thermal/rockchip-thermal.yaml
+@@ -24,6 +24,7 @@ properties:
+       - rockchip,rk3576-tsadc
+       - rockchip,rk3588-tsadc
+       - rockchip,rv1108-tsadc
++      - rockchip,rv1126-tsadc
+ 
+   reg:
+     maxItems: 1
+@@ -33,12 +34,14 @@ properties:
+ 
+   clocks:
+     minItems: 2
+-    maxItems: 2
++    maxItems: 3
+ 
+   clock-names:
++    minItems: 2
+     items:
+       - const: tsadc
+       - const: apb_pclk
++      - const: phy_clk
+ 
+   nvmem-cells:
+     items:
+@@ -128,12 +131,30 @@ allOf:
+               - rockchip,rk3366-tsadc
+               - rockchip,rk3399-tsadc
+               - rockchip,rk3568-tsadc
++              - rockchip,rv1126-tsadc
+     then:
+       required:
+         - rockchip,grf
+     else:
+       properties:
+         rockchip,grf: false
++  - if:
++      properties:
++        compatible:
++          contains:
++            const: rockchip,rv1126-tsadc
++    then:
++      properties:
++        clocks:
++          minItems: 3
++        clock-names:
++          minItems: 3
++    else:
++      properties:
++        clocks:
++          maxItems: 2
++        clock-names:
++          maxItems: 2
+   - if:
+       not:
+         properties:

@@ -1,0 +1,23 @@
+#!/bin/sh
+# Mainline kernel variant: called by /usr/sbin/ab-boot right before the reboot
+# of a failed trial start, $1 = reason. Writes a diagnosis into /dev/pmsg0
+# (ramoops pmsg zone, RAM only, survives the warm reboot). Whichever kernel
+# starts next, also the BSP 4.19 one after the A/B fallback, shows it in
+# /var/log/aa-proxy-pstore.log (S02pstore). No eMMC write. Red LED on.
+echo 255 > /sys/class/leds/rgb-red/brightness 2>/dev/null
+[ -c /dev/pmsg0 ] || exit 0
+{
+  echo "=== ab-boot Fehlstart $(date '+%Y-%m-%d %H:%M:%S') $(uname -r)"
+  echo "Grund: $1"
+  echo "--- cmdline"; cat /proc/cmdline
+  echo "--- udc"; ls /sys/class/udc 2>&1
+  echo "--- net"; ls /sys/class/net 2>&1
+  echo "--- bluetooth"; ls /sys/class/bluetooth 2>&1
+  echo "--- modules"; cat /proc/modules 2>&1
+  echo "--- cpufreq"; cat /sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq 2>&1
+  echo "--- mmc1 ios"; cat /sys/kernel/debug/mmc1/ios 2>&1
+  echo "--- regulators"; cat /sys/kernel/debug/regulator/regulator_summary 2>&1 | head -n 30
+  echo "--- hostapd/ab log"; logread 2>/dev/null | grep -E "hostapd|ab-boot|brcmf|cs317" | tail -n 60
+  echo "--- dmesg"; dmesg | tail -n 400
+} > /dev/pmsg0 2>&1
+exit 0

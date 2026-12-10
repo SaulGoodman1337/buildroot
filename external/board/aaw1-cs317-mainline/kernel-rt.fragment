@@ -1,0 +1,5 @@
+# Optional: PREEMPT_RT instead of PREEMPT (build-dongle-mainline.yml input rt=ja).
+# Interrupt handlers run as SCHED_FIFO threads (irq/NN-mmc1, irq/NN-brcmf_oob...),
+# spinlocks become sleeping locks. Test variant only: measure against PREEMPT
+# with latency_stats/bootdiag before keeping it.
+CONFIG_PREEMPT_RT=y

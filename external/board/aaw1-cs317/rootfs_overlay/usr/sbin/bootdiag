@@ -76,6 +76,7 @@ kernel_phase() {
   dmesg | sed -n 's/^\[ *\([0-9.]*\)\] \(.*\)$/\1 \2/p' | awk '
     /Booting Linux/ || /Freeing unused kernel memory/ || /Run .* as init process/ ||
     /random: crng init done/ || /Firmware up/ || /dhd_bus_devreset|dhd_conf_set_country|Country code/ ||
+    /brcmfmac: .*Firmware: |brcmf_c_process_clm_blob|mmc1: new |mmc_host mmc1: Bus speed|BCM: using BD address|cpufreq|pstore/ ||
     /wlan0:/ && !s++ || /dwc3/ && !d++ || /mmcblk0: mmc0/ || /EXT4-fs \(mmcblk0p[12]\): mounted/ ||
     /Bluetooth: hci0/ && !b++ || /usb .* new high-speed/ || /configfs-gadget/ && !g++ {
       printf "%8.2f  kernel: %s\n", $1, substr($0, index($0, " ") + 1, 100)

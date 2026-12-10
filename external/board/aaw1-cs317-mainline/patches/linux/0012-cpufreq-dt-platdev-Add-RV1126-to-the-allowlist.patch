@@ -1,0 +1,22 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Daniel Golle <daniel@makrotopia.org>
+Date: Thu, 10 Dec 2026 10:26:08 +0000
+Subject: [PATCH 12/16] cpufreq: dt-platdev: Add RV1126 to the allowlist
+
+Taken from OpenWrt target/linux/rockchip/patches-6.18/174-01-cpufreq-dt-platdev-add-rv1126-to-the-allowlist.patch (openwrt a16b5d8), rebased onto Linux 7.3.8.
+---
+ drivers/cpufreq/cpufreq-dt-platdev.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/drivers/cpufreq/cpufreq-dt-platdev.c b/drivers/cpufreq/cpufreq-dt-platdev.c
+index 371ca1fe9..f7a3360d1 100644
+--- a/drivers/cpufreq/cpufreq-dt-platdev.c
++++ b/drivers/cpufreq/cpufreq-dt-platdev.c
+@@ -80,6 +80,7 @@ static const struct of_device_id allowlist[] __initconst = {
+ 	  .data = &(struct cpufreq_dt_platform_data)
+ 		{ .have_governor_per_policy = true, },
+ 	},
++	{ .compatible = "rockchip,rv1126", },
+ 
+ 	{ .compatible = "spacemit,k1", },
+ 

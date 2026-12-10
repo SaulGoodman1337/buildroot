@@ -1,0 +1,20 @@
+#!/bin/sh
+# Mainline kernel variant: extra condition for an A/B trial start (called by
+# /usr/sbin/ab-boot after aa-proxy-rs passed its own checks).
+# aa-proxy-rs answers /version even when the new kernel's drivers failed. A slot
+# confirmed without Wi-Fi AP could not be reflashed over the dongle Wi-Fi any
+# more, so a trial start of this variant only counts when
+#  - the AP is up (hostapd-start wrote /run/ap-ready, brcmfmac + hostapd ok),
+#  - the USB device controller towards the car exists (DWC3 gadget probed),
+#  - Bluetooth hci0 exists (hci_bcm + patchram ok).
+# Output: first line = reason when not ok (ab-boot logs it).
+# AB_CHECK_ROOT: path prefix for the host test (tests/ab-rollback-sim.sh).
+R=${AB_CHECK_ROOT:-}
+if [ -e "$R/run/ap-failed" ]; then
+  echo "WLAN-AP fehlgeschlagen (/run/ap-failed, brcmfmac/hostapd)"; exit 1
+fi
+[ -e "$R/run/ap-ready" ] || { echo "WLAN-AP noch nicht bereit (/run/ap-ready fehlt, wlan0: $([ -d "$R/sys/class/net/wlan0" ] && echo da || echo fehlt))"; exit 1; }
+set -- "$R"/sys/class/udc/*
+[ -e "$1" ] || { echo "kein USB-Device-Controller (/sys/class/udc leer, DWC3/inno-usb2)"; exit 1; }
+[ -e "$R/sys/class/bluetooth/hci0" ] || { echo "kein Bluetooth hci0 (hci_bcm/BCM4345C0.hcd)"; exit 1; }
+exit 0

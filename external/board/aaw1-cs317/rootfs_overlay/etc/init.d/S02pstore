@@ -1,0 +1,29 @@
+#!/bin/sh
+# CS317: read what the previous boot left in the RAM-backed pstore (ramoops at
+# 0x8000000, same layout in the 4.19 BSP kernel and in the mainline kernel).
+# After a warm reboot (panic=5, watchdog, ab-boot reboot) the old kernel log
+# (console-ramoops-0), a panic dump (dmesg-ramoops-N) and what userspace wrote
+# to /dev/pmsg0 (pmsg-ramoops-0, e.g. the mainline ab-boot fail hook) are
+# readable here. Copied to /var/log/aa-proxy-pstore.log (/var/log is RAM),
+# which the aa-proxy-rs log download (/download, glob aa-proxy-*log) and the
+# app's dongle log export pick up. Nothing is written to the eMMC.
+# Empty after a cold start (power off clears the RAM).
+P=/sys/fs/pstore
+OUT=/var/log/aa-proxy-pstore.log
+case "$1" in
+  start|"")
+    mountpoint -q $P 2>/dev/null || mount -t pstore pstore $P 2>/dev/null || exit 0
+    set -- $P/*
+    [ -e "$1" ] || exit 0
+    {
+      echo "pstore $(date '+%Y-%m-%d %H:%M:%S') kernel=$(uname -r)"
+      for f in "$@"; do
+        echo "===== ${f##*/} ($(wc -c < "$f") B)"
+        cat "$f"
+        echo
+      done
+    } > $OUT 2>/dev/null
+    logger -t pstore "Vorstart hinterliess: $(cd $P && echo *) -> $OUT"
+    ;;
+esac
+exit 0

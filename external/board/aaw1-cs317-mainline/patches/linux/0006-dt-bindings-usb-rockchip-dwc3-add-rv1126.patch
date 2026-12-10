@@ -1,0 +1,79 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Daniel Golle <daniel@makrotopia.org>
+Date: Thu, 10 Dec 2026 10:26:05 +0000
+Subject: [PATCH 06/16] dt-bindings: usb: rockchip,dwc3: add rv1126
+
+Taken from OpenWrt target/linux/rockchip/patches-6.18/170-06-dt-bindings-usb-rockchip-dwc3-add-rv1126.patch (openwrt a16b5d8), rebased onto Linux 7.3.8.
+---
+ .../bindings/usb/rockchip,dwc3.yaml           | 25 ++++++++++++++++---
+ 1 file changed, 22 insertions(+), 3 deletions(-)
+
+diff --git a/Documentation/devicetree/bindings/usb/rockchip,dwc3.yaml b/Documentation/devicetree/bindings/usb/rockchip,dwc3.yaml
+index 0554dbc4b..9503cef57 100644
+--- a/Documentation/devicetree/bindings/usb/rockchip,dwc3.yaml
++++ b/Documentation/devicetree/bindings/usb/rockchip,dwc3.yaml
+@@ -31,6 +31,7 @@ select:
+           - rockchip,rk3568-dwc3
+           - rockchip,rk3576-dwc3
+           - rockchip,rk3588-dwc3
++          - rockchip,rv1126-dwc3
+   required:
+     - compatible
+ 
+@@ -44,6 +45,7 @@ properties:
+           - rockchip,rk3568-dwc3
+           - rockchip,rk3576-dwc3
+           - rockchip,rk3588-dwc3
++          - rockchip,rv1126-dwc3
+       - const: snps,dwc3
+ 
+   reg:
+@@ -53,7 +55,7 @@ properties:
+     maxItems: 1
+ 
+   clocks:
+-    minItems: 3
++    minItems: 2
+     items:
+       - description:
+           Controller reference clock, must to be 24 MHz
+@@ -68,10 +70,12 @@ properties:
+           PIPE clock
+ 
+   clock-names:
+-    minItems: 3
++    minItems: 2
+     items:
+       - const: ref_clk
+-      - const: suspend_clk
++      - enum:
++          - suspend_clk
++          - bus_clk
+       - const: bus_clk
+       - enum:
+           - grf_clk
+@@ -143,9 +147,24 @@ allOf:
+     then:
+       properties:
+         clocks:
++          minItems: 3
+           maxItems: 3
+         clock-names:
++          minItems: 3
+           maxItems: 3
++  - if:
++      properties:
++        compatible:
++          contains:
++            const: rockchip,rv1126-dwc3
++    then:
++      properties:
++        clocks:
++          maxItems: 2
++        clock-names:
++          items:
++            - const: ref_clk
++            - const: bus_clk
+   - if:
+       properties:
+         compatible:
