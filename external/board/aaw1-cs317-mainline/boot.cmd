@@ -17,6 +17,11 @@ echo "Running boot script (Linux mainline)"
 #    bootlimit tries. Plain rootwait would wait forever on a wrong DTB.
 #  - no bcmdhd.dhd_idletime: brcmfmac is a module here, S10brcm_patchram passes
 #    idletime=0 when loading it.
+#  - no "quiet" (ML-2, 10.12.2026): the ramoops console only records what
+#    passes the console loglevel, with quiet only warnings. Without it the
+#    whole kernel log of a failed start survives the warm reset and shows up
+#    after the fallback in /var/log/aa-proxy-pstore.log. Costs ~0.3 s of UART
+#    output per boot, acceptable for the test variant.
 # No init= here on purpose (CONFIG_CMDLINE_EXTEND, see the BSP boot.cmd).
 # Trial start (upgrade_available=1, set by swupdate until ab-boot confirms):
 # start the hardware watchdog (dw_wdt @ 0xff680000) already here, so that a
@@ -39,7 +44,7 @@ if test "${upgrade_available}" = "1"; then
   setenv wdtargs "watchdog.open_timeout=120"
 fi
 
-setenv bootargs "console=${console} rw root=/dev/mmcblk0p${bootpart} rootfstype=ext4 rootwait=15 quiet panic=5 systemd.machine_id=${cpuid#} ${wdtargs}"
+setenv bootargs "console=${console} rw root=/dev/mmcblk0p${bootpart} rootfstype=ext4 rootwait=15 panic=5 systemd.machine_id=${cpuid#} ${wdtargs}"
 
 load ${devtype} ${devnum}:${bootpart} ${kernel_addr_r} ${prefix}${kernelimg}
 

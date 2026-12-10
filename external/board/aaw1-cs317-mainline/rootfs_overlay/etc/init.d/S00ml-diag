@@ -1,0 +1,65 @@
+#!/bin/sh
+# Mainline test kernel: boot stages without a serial console (10.12.2026).
+# Runs in the background for the first 150 s of every start. Each time the
+# first missing part changes it
+#  - writes a line to /dev/kmsg ("cs317-ml: ..."): goes into dmesg AND into
+#    the ramoops console (pstore, RAM), so after a warm reset/fallback the
+#    next start (also 4.19) shows it in /var/log/aa-proxy-pstore.log,
+#  - shows a blink code on the blue LED (rgb-blue), as long as something is
+#    missing:
+#      kernel default (before this script): green on + blue heartbeat
+#      blue slow 1 s on / 1 s off ...... WLAN (wlan0 missing or hotspot not up)
+#      blue fast 5x per second ......... USB gadget towards the car (no UDC)
+#      blue short flash every 2 s ...... Bluetooth (hci0 missing or aa-proxy-rs
+#                                        does not get the adapter)
+#      blue off, green on .............. aa-proxy-rs not running
+#      everything there ................ LEDs left to aa-proxy-rs (green
+#                                        heartbeat = waiting for the phone)
+#    ab-boot turns red on before a failed trial start reboots.
+# Nothing is written to the eMMC.
+LOG=${AB_PROXY_LOG:-/var/log/aa-proxy-rs.log}
+B=/sys/class/leds/rgb-blue
+up() { read -r u _ < /proc/uptime; echo "${u%.*}"; }
+kmsg() { echo "cs317-ml: up=$(up)s $*" > /dev/kmsg 2>/dev/null; }
+blink() { # $1 on ms, $2 off ms ("" = off)
+  if [ -z "$1" ]; then echo none > $B/trigger; echo 0 > $B/brightness; return; fi
+  echo timer > $B/trigger; echo "$1" > $B/delay_on; echo "$2" > $B/delay_off
+} 2>/dev/null
+state() {
+  [ -d /sys/class/net/wlan0 ] || { echo "wlan0 fehlt (brcmfmac/SDIO)"; return; }
+  [ -e /run/ap-failed ] && { echo "Hotspot fehlgeschlagen (hostapd)"; return; }
+  [ -e /run/ap-ready ] || { echo "Hotspot noch nicht oben"; return; }
+  set -- /sys/class/udc/*; [ -e "$1" ] || { echo "kein USB-Device-Controller"; return; }
+  [ -e /sys/class/bluetooth/hci0 ] || { echo "kein Bluetooth hci0 (hci_bcm)"; return; }
+  grep -q "Opened bluetooth adapter" "$LOG" 2>/dev/null || { echo "Bluetooth-Adapter nicht nutzbar (aa-proxy-rs wartet)"; return; }
+  pidof aa-proxy-rs >/dev/null 2>&1 || { echo "aa-proxy-rs laeuft nicht"; return; }
+  echo ok
+}
+code() {
+  case "$1" in
+    wlan0*|Hotspot*) blink 1000 1000 ;;
+    kein\ USB*) blink 100 100 ;;
+    *Bluetooth*) blink 150 1850 ;;
+    aa-proxy-rs*) blink "" ;;
+  esac
+}
+run() {
+  kmsg "Userspace laeuft ($(cat /etc/image-version 2>/dev/null | head -n 1))"
+  last=""
+  while [ "$(up)" -lt 150 ]; do
+    s=$(state)
+    if [ "$s" != "$last" ]; then
+      kmsg "Stand: $s"
+      [ "$s" = ok ] && break
+      code "$s"
+      last=$s
+    fi
+    sleep 1
+  done
+  # the kernel lines themselves are in the console (boot.cmd has no "quiet")
+  [ "$s" = ok ] || kmsg "nach 150 s fehlt: $s"
+}
+case "$1" in
+  start|"") run </dev/null >/dev/null 2>&1 & ;;
+esac
+exit 0

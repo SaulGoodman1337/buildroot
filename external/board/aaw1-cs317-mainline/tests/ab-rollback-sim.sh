@@ -56,7 +56,9 @@ env_reset() { rm -f "$T/env.bin"; dd if=/dev/zero of="$T/env.bin" bs=1k count=64
 getenv() { v=$("$T/bin/fw_printenv" -n "$1" 2>/dev/null); echo "${v:-}"; }
 setv()   { "$T/bin/fw_setenv" "$@" 2>/dev/null; }
 
-# slot contents: kernel (bsp|ml) and behaviour (ok|panic|hang|noproxy|nowlan|nousb|nobt)
+# slot contents: kernel (bsp|ml) and behaviour (ok|panic|hang|noproxy|nowlan|nousb|nobt|btsetup)
+# btsetup = hci0 in sysfs, but the controller setup failed and aa-proxy-rs never opens
+# the adapter (what ML-1 did on 10.12.2026: confirmed by the old check, stuck)
 put_slot() { echo "$2" > "$T/slots/p$1/kernel"; echo "$3" > "$T/slots/p$1/mode"
              echo "dongle-$2-$3" > "$T/slots/p$1/etc/image-version"; }
 
@@ -90,7 +92,10 @@ boot_once() {
   # user space: fake /run + /sys of the mainline variant
   rm -rf "$T/root"; mkdir -p "$T/root/run" "$T/root/sys/class/udc/ffd00000.usb" "$T/root/sys/class/bluetooth/hci0" "$T/root/sys/class/net/wlan0"
   touch "$T/root/run/ap-ready"
+  mkdir -p "$T/root/var/log"
+  printf '%s\n' "aa-proxy-rs 🥏 Opened bluetooth adapter <b>hci0</> with address <b>00:11:22:33:44:55</b>" > "$T/root/var/log/aa-proxy-rs.log"
   case "$m" in
+    btsetup) printf '%s\n' "WARN Bluetooth adapter not ready yet (attempt 9): No Bluetooth adapter present; retrying" > "$T/root/var/log/aa-proxy-rs.log" ;;
     nowlan) rm -f "$T/root/run/ap-ready"; touch "$T/root/run/ap-failed" ;;
     nousb)  rm -rf "$T/root/sys/class/udc/"* ;;
     nobt)   rm -rf "$T/root/sys/class/bluetooth/hci0" ;;
@@ -153,6 +158,7 @@ scenario "aa-proxy-rs startet nicht"  noproxy
 scenario "WLAN-AP fehlt"              nowlan
 scenario "USB-Gadget fehlt"           nousb
 scenario "Bluetooth fehlt"            nobt
+scenario "BT-Setup scheitert (ML-1)"  btsetup
 
 # power cut in the middle of the trial window: env keeps counting, nothing lost
 LOG=""; env_reset bootpart=1 upgrade_available=0 bootcount=0 bootlimit=5

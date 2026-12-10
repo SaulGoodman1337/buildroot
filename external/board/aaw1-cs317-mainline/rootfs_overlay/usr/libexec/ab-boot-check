@@ -17,4 +17,17 @@ fi
 set -- "$R"/sys/class/udc/*
 [ -e "$1" ] || { echo "kein USB-Device-Controller (/sys/class/udc leer, DWC3/inno-usb2)"; exit 1; }
 [ -e "$R/sys/class/bluetooth/hci0" ] || { echo "kein Bluetooth hci0 (hci_bcm/BCM4345C0.hcd)"; exit 1; }
+# hci0 in sysfs only means hci_bcm probed. When the controller setup fails
+# (no answer on the UART, patchram, baud switch) hci0 stays there, bluetoothd
+# never gets the adapter and aa-proxy-rs loops in bluetooth::init BEFORE its
+# main loop, while its web server already answers /version. ML-1 (10.12.2026)
+# was confirmed exactly like that and stayed on the broken slot. So the
+# trial start also needs aa-proxy-rs to have opened the adapter (its log line
+# "Opened bluetooth adapter", written after bluer got and powered hci0).
+L="$R${AB_PROXY_LOG:-/var/log/aa-proxy-rs.log}"
+if [ -f "$L" ]; then
+  grep -q "Opened bluetooth adapter" "$L" || { echo "Bluetooth: aa-proxy-rs bekommt den Adapter nicht ($(grep -o 'Bluetooth [a-z ]*\(ready yet\|still failing\)[^;]*' "$L" | tail -n 1))"; exit 1; }
+else
+  echo "Bluetooth: kein aa-proxy-rs-Log ($L)"; exit 1
+fi
 exit 0

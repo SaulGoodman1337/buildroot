@@ -56,7 +56,11 @@ OTP (188), NPU, ISP, Kamera, Display, Audio.
 - eMMC HS200 8 Bit, wie im BSP ohne vqmmc/vmmc.
 - `ramoops` bei 0x8000000 (1 MiB) mit identischem Layout wie im BSP: die
   Logs eines fehlgeschlagenen Starts sind nach dem Rückfall auch unter 4.19 lesbar.
-- LEDs: grün an + blau als Heartbeat = Mainline läuft; rot = ab-boot-Fehler.
+- LEDs: grün an + blau als Heartbeat = Mainline-Kernel läuft (Kernel-Vorgabe); rot = ab-boot-Fehler.
+  Ab ML-2 zeigt `S00ml-diag` im Userspace Blinkcodes auf Blau, solange etwas fehlt: langsam 1 s =
+  WLAN (wlan0 oder Hotspot), schnell 5/s = USB-Gadget, kurzer Blitz alle 2 s = Bluetooth, aus (nur
+  grün) = aa-proxy-rs läuft nicht. Ist alles da, übernimmt aa-proxy-rs (grün blinkend = wartet aufs
+  Handy, blau an = verbunden). Jeder Stufenwechsel steht als `cs317-ml:` im Kernel-Log.
 
 ## Kernel-Konfiguration
 
@@ -92,13 +96,16 @@ Nutzen gering (Latenz entsteht auf Luftstrecke und im Telefon), daher als A/B-Te
 3. Kommt Userspace hoch, entscheidet `/usr/sbin/ab-boot` (S01): bestätigt nur,
    wenn aa-proxy-rs stabil läuft, `/version` antwortet **und** die
    Zusatzprüfung `/usr/libexec/ab-boot-check` grün ist (AP oben laut
-   `/run/ap-ready`, UDC vorhanden, `hci0` vorhanden). Sonst nach 90 s
+   `/run/ap-ready`, UDC vorhanden, `hci0` vorhanden **und** aa-proxy-rs hat den Bluetooth-Adapter
+   geöffnet, Logzeile „Opened bluetooth adapter“). Letzteres seit ML-2: ML-1 blieb mit der
+   Kernel-LED-Vorgabe stehen, aa-proxy-rs beantwortet `/version` schon vor dem BT-Setup. Sonst nach 90 s
    `reboot -f`. Ohne diese Prüfung würde ein Slot mit totem WLAN bestätigt
    und der Dongle wäre ohne Kabel nicht mehr per WLAN flashbar.
 4. Vor dem Neustart schreibt `/usr/libexec/ab-boot-fail` den Grund, cmdline,
    Module, cpufreq, `mmc1/ios`, `regulator_summary`, logread- und dmesg-Auszug
    nach `/dev/pmsg0` (pstore im RAM, übersteht den Warmstart).
-5. Der nächste Start (egal welcher Kernel) holt pstore per `S02pstore` nach
+5. Ohne `quiet` (ab ML-2) landet das ganze Kernel-Log im ramoops-Konsolenpuffer.
+   Der nächste Start (egal welcher Kernel) holt pstore per `S02pstore` nach
    `/var/log/aa-proxy-pstore.log` (RAM). Das landet im Log-Download der App
    (`/download`). Auf die eMMC wird dafür nichts geschrieben.
 
