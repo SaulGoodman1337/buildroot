@@ -45,7 +45,7 @@ details>summary{cursor:pointer;font-weight:600}
 <section><details><summary>Latenzstatistik</summary><pre id="lat">–</pre></details></section>
 
 <script>
-const MAIN=["mitm","plain_link","plain_link_topic","ssid","wpa_passphrase","band","channel","wifi_channel_width","country_code","usb_gadget_write_transfer_bytes","usb_gadget_write_pipelined","phone_keepawake_ms","phone_tcp_quickack","latency_stats","stats_interval","legacy","logfile"];
+const MAIN=["plain_link","plain_link_topic","ssid","wpa_passphrase","band","channel","wifi_channel_width","country_code","usb_gadget_write_transfer_bytes","usb_gadget_write_pipelined","phone_keepawake_ms","phone_tcp_quickack","latency_stats","stats_interval","logfile"];
 let cfg={},schema={},sections=[];
 const $=id=>document.getElementById(id);
 function esc(s){return String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]))}

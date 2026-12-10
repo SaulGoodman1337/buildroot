@@ -39,15 +39,17 @@ endif
 # io-uring is intentionally disabled on all platforms for now.
 # Keep the guard on the package itself so the options are not selected
 # for boards that do not build this package.
+# mitm and legacy-usb are cargo features since patch 0031 (default on).
 # media, overlay, companion-bt and web-ui are cargo features since patch 0013
 # (default on); --no-default-features drops them too, so boards that keep the
 # full feature set name them explicitly.
-AA_PROXY_RS_FULL_FEATURES = media,overlay,companion-bt,web-ui,bt-audio
+AA_PROXY_RS_FULL_FEATURES = media,overlay,companion-bt,web-ui,bt-audio,mitm,legacy-usb
 ifeq ($(BR2_PACKAGE_AA_PROXY_RS),y)
 ifeq ($(findstring aaw1-cs317,$(CONFIG_DIR)),aaw1-cs317)
-# CS317 (MIB2 build): passthrough only (mitm=false, plain_link instead of
-# WASM hooks), so no wasmtime/cranelift and no OpenSSL; MITM would still
-# work with rustls. Smaller binary, less RSS, faster start.
+# CS317 (MIB2 build): passthrough only, plain_link instead of WASM hooks.
+# Without the mitm feature (patch 0031) there is no TLS code at all (no
+# rustls, no OpenSSL, no wasmtime), without legacy-usb no MTP stage
+# (Daniel 10.12.2026: "legacy und mitm komplett rausbauen").
 # Also without media, overlay, companion-bt and the built-in web UI: the HTTP
 # API stays, "/" serves the board's own page (/usr/share/aa-proxy-rs/www).
 AA_PROXY_RS_CARGO_BUILD_OPTS += --no-default-features

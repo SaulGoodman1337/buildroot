@@ -9,11 +9,16 @@
 #    /data. Afterwards every value stays changeable in the web UI/app.
 # Format: one "key = value" per line, top-level keys only, TOML values.
 
+# legacy and mitm: the cs317 image has no code for either mode any more
+# (patch 0031). The keys stay here as false on purpose: an older image on
+# the other A/B slot (rollback) still has the code and must read the value
+# that works with the MIB2.
 # USB to the MIB2: legacy USB mode breaks the connection ("Unable to connect.
 # Please check whether the mobile device supports Android Auto."), the radio
 # needs the accessory gadget only after ACCESSORY=START (Daniel 10.12. 21:02,
 # same fix as with the original aa-proxy at the start).
 legacy = false
+# only evaluated inside the legacy MTP stage; kept as Daniel set it
 usb_gadget_require_accessory_start = true
 
 # Passthrough (no MITM) with the clear text side channel for the

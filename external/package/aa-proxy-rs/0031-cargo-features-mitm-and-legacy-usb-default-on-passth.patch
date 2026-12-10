@@ -1,0 +1,1725 @@
+From efc4f2b29c5cfa3d5fb97d9d169f3e6a3a17c026 Mon Sep 17 00:00:00 2001
+From: SaulGoodman1337 <4953452+SaulGoodman1337@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 20:20:04 +0000
+Subject: [PATCH] cargo features mitm and legacy-usb (default on):
+ passthrough-only builds without TLS MITM and MTP stage
+
+Builds without "mitm" have no TLS code (src/ssl*.rs, rustls not linked):
+proxy() always takes the passthrough path (plain_link unchanged), the
+MITM section of the settings (mitm, tls_backend and its subsections) is
+not offered. Builds without "legacy-usb" have no MTP stage (src/mtp/)
+and no "legacy" setting; the accessory gadget is presented directly.
+
+AppConfig::load forces both modes off in such builds; save() still writes
+mitm = false / legacy = false, so an older image on the other A/B slot
+reads the values that work. openssl-backend and wasm-scripting imply mitm.
+---
+ Cargo.toml             |   19 +-
+ src/config.rs          |   54 +-
+ src/lib.rs             |    3 +
+ src/main.rs            |    2 +-
+ src/mitm.rs            | 1260 +++++++++++++++++++++-------------------
+ src/packet_fragment.rs |    2 +
+ src/proxy.rs           |    9 +-
+ src/usb_functionfs.rs  |   17 +-
+ 8 files changed, 743 insertions(+), 623 deletions(-)
+
+diff --git a/Cargo.toml b/Cargo.toml
+index b552523..378027b 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -12,7 +12,7 @@ repository = 'https://github.com/manio/aa-proxy-rs'
+ default-run = "aa-proxy-rs"
+ 
+ [features]
+-default = ["wasm-scripting", "io-uring", "openssl-backend", "media", "overlay", "companion-bt", "web-ui", "bt-audio"]
++default = ["wasm-scripting", "io-uring", "openssl-backend", "media", "overlay", "companion-bt", "web-ui", "bt-audio", "mitm", "legacy-usb"]
+ # The following five are on by default, so a plain `cargo build` keeps every function.
+ # Builds that run aa-proxy-rs as a pure passthrough proxy (no MITM video work) can leave
+ # them out to save binary size and RAM; the disabled modules are replaced by no-op stubs
+@@ -32,7 +32,16 @@ bt-audio = []
+ # Legacy openssl TLS backend (src/ssl_openssl.rs), for head units that only
+ # offer suites rustls cannot negotiate (e.g. TLS_RSA_WITH_AES_128_CBC_SHA).
+ # On by default. Build without it to drop the openssl dependency (rustls only).
+-openssl-backend = ["dep:openssl"]
++openssl-backend = ["dep:openssl", "mitm"]
++# TLS man-in-the-middle mode (`mitm = true`: decrypt, modify and re-encrypt the AA
++# session; src/ssl*.rs, rustls). On by default. Without it aa-proxy-rs is a pure
++# passthrough proxy: the `mitm`/`tls_backend` keys and the whole MITM section of the
++# settings are gone, the TLS code is not built, plain_link keeps working.
++mitm = ["dep:rustls", "dep:rustls-pki-types"]
++# "legacy" USB mode: an MTP stage (src/mtp/) before the accessory gadget for head
++# units that want to see a media device first. On by default. Without it the
++# `legacy` key is gone and the dongle always presents the accessory gadget directly.
++legacy-usb = []
+ # NOTE: the real HU-via-USB-gadget path (src/usb_functionfs.rs) currently
+ # only works in builds *without* this feature — see the module docs there.
+ # With `io-uring` active, only DHU/TCP head-unit-emulator mode works;
+@@ -42,7 +51,7 @@ io-uring = ["dep:tokio-uring"]
+ # through the vendor cvi_mpi libraries. Needs, at build time, CVI_MPI_INC (cvi_mpi headers)
+ # and CVI_MPI_LIB (libsys/libvenc/libvdec/libatomic for the target), see build.rs.
+ cvi = ["dep:cc", "overlay"]
+-wasm-scripting = ["wasmtime", "wasmtime/component-model", "wasmtime-wasi", "notify"]
++wasm-scripting = ["mitm", "wasmtime", "wasmtime/component-model", "wasmtime-wasi", "notify"]
+ 
+ [dependencies]
+ dbus = { version = "0.9.7", features = ["vendored"] }
+@@ -66,11 +75,11 @@ clap = { version = "4.5.37", features = ["derive"] }
+ humantime = "2.1.0"
+ log = "0.4.22"
+ netif = "0.1.6"
+-rustls = { version = "0.23" }
++rustls = { version = "0.23", optional = true }
+ # Legacy TLS backend for head units rustls cannot negotiate (e.g. 0x002F).
+ # No "vendored" feature: link the OpenSSL already provided by the target sysroot.
+ openssl = { version = "0.10", optional = true }
+-rustls-pki-types = "1"
++rustls-pki-types = { version = "1", optional = true }
+ nusb = { version = "0.2.3", features = ["tokio"] }
+ thiserror = "2.0.12"
+ byteorder = "1.5.0"
+diff --git a/src/config.rs b/src/config.rs
+index 212cbba..3a07308 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -1488,7 +1488,24 @@ impl AppConfig {
+             return Err(Box::new(e));
+         }
+ 
+-        Ok(file_config.unwrap())
++        #[allow(unused_mut)]
++        let mut cfg: Self = file_config.unwrap();
++        cfg.drop_unbuilt_modes();
++        Ok(cfg)
++    }
++
++    /// Builds without the "mitm" / "legacy-usb" features have no code for these modes.
++    /// The keys stay in config.toml with `false` (written by `save`), so an older image on
++    /// the other A/B slot that still has the code reads the value that works here.
++    pub fn drop_unbuilt_modes(&mut self) {
++        #[cfg(not(feature = "mitm"))]
++        {
++            self.mitm = false;
++        }
++        #[cfg(not(feature = "legacy-usb"))]
++        {
++            self.legacy = false;
++        }
+     }
+ 
+     pub fn save(&self, config_file: PathBuf) {
+@@ -1797,7 +1814,40 @@ impl AppConfig {
+     }
+ 
+     pub fn load_config_json() -> Result<ConfigJson, Box<dyn std::error::Error>> {
+-        let parsed: ConfigJson = serde_json::from_str(Self::CONFIG_JSON)?;
++        #[allow(unused_mut)]
++        let mut parsed: ConfigJson = serde_json::from_str(Self::CONFIG_JSON)?;
++        // settings of modes this build has no code for are not offered at all
++        #[cfg(not(feature = "mitm"))]
++        parsed.titles.retain(|t| !t.title.contains("MITM"));
++        #[cfg(not(feature = "legacy-usb"))]
++        for t in parsed.titles.iter_mut() {
++            t.values.shift_remove("legacy");
++        }
+         Ok(parsed)
+     }
+ }
++
++#[cfg(test)]
++mod unbuilt_modes_tests {
++    use super::*;
++
++    #[test]
++    fn schema_and_config_drop_unbuilt_modes() {
++        let j = AppConfig::load_config_json().unwrap();
++        fn has(t: &ConfigValues, k: &str) -> bool {
++            t.values.contains_key(k) || t.subsections.iter().any(|s| has(s, k))
++        }
++        let offered = |k: &str| j.titles.iter().any(|t| has(t, k));
++        assert_eq!(offered("mitm"), cfg!(feature = "mitm"));
++        assert_eq!(offered("tls_backend"), cfg!(feature = "mitm"));
++        assert_eq!(offered("legacy"), cfg!(feature = "legacy-usb"));
++        assert!(offered("plain_link"));
++
++        let mut c = AppConfig::default();
++        c.mitm = true;
++        c.legacy = true;
++        c.drop_unbuilt_modes();
++        assert_eq!(c.mitm, cfg!(feature = "mitm"));
++        assert_eq!(c.legacy, cfg!(feature = "legacy-usb"));
++    }
++}
+diff --git a/src/lib.rs b/src/lib.rs
+index d043232..935c457 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -91,6 +91,7 @@ pub mod mpegts;
+ #[cfg(not(feature = "media"))]
+ #[path = "stub/mpegts.rs"]
+ pub mod mpegts;
++#[cfg(feature = "legacy-usb")]
+ pub mod mtp;
+ #[cfg(feature = "overlay")]
+ pub mod overlay;
+@@ -122,9 +123,11 @@ pub mod sdr_ui_preview;
+ #[cfg(not(feature = "media"))]
+ #[path = "stub/sdr_ui_preview.rs"]
+ pub mod sdr_ui_preview;
++#[cfg(feature = "mitm")]
+ pub mod ssl;
+ #[cfg(feature = "openssl-backend")]
+ pub mod ssl_openssl;
++#[cfg(feature = "mitm")]
+ pub mod ssl_rustls;
+ pub mod sysinfo;
+ pub mod usb_functionfs;
+diff --git a/src/main.rs b/src/main.rs
+index 85e3381..26e0df7 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -933,7 +933,7 @@ async fn tokio_main(
+     let mut usb = None;
+     if !cfg.dhu {
+         usb = Some(FfsGadget::new(
+-            cfg.legacy,
++            cfg.legacy && cfg!(feature = "legacy-usb"),
+             cfg.udc.clone(),
+             cfg.usb_stick.clone(),
+         ));
+diff --git a/src/mitm.rs b/src/mitm.rs
+index 40d7173..a6596cd 100644
+--- a/src/mitm.rs
++++ b/src/mitm.rs
+@@ -1,3 +1,15 @@
++// Without the "mitm" feature only the passthrough half of proxy() is built; the packet
++// modification helpers below stay (other modules use their types) but are unused.
++#![cfg_attr(
++    not(feature = "mitm"),
++    allow(
++        dead_code,
++        unused_imports,
++        unused_variables,
++        unused_mut,
++        unreachable_code
++    )
++)]
+ use crate::album_art_inject::{
+     set_global_metadata_text_prefix, AlbumArtProcessResult, MapAlbumArtInjector,
+ };
+@@ -28,6 +40,7 @@ use crate::mitm_prettyprint::{
+ };
+ use crate::sdr_snapshot;
+ use crate::sdr_ui;
++#[cfg(feature = "mitm")]
+ use crate::ssl::{AaConnection, SslMemBuf, TlsBackend};
+ use crate::vendor_ext::{
+     add_vendor_extension_service, ensure_vendor_channel_open, ensure_vendor_topic_event_bridge,
+@@ -1063,6 +1076,7 @@ pub struct Packet {
+ 
+ impl Packet {
+     /// payload encryption if needed
++    #[cfg(feature = "mitm")]
+     async fn encrypt_payload(
+         &mut self,
+         mem_buf: &mut SslMemBuf,
+@@ -1077,6 +1091,7 @@ impl Packet {
+     }
+ 
+     /// payload decryption if needed
++    #[cfg(feature = "mitm")]
+     async fn decrypt_payload(
+         &mut self,
+         mem_buf: &mut SslMemBuf,
+@@ -1113,6 +1128,7 @@ impl Packet {
+     }
+ 
+     /// decapsulates SSL payload and feeds it into rustls
++    #[cfg(feature = "mitm")]
+     async fn ssl_decapsulate_write(&self, mem_buf: &mut SslMemBuf) -> Result<()> {
+         let message_type = u16::from_be_bytes(self.payload[0..=1].try_into()?);
+         if message_type == ControlMessageType::MESSAGE_ENCAPSULATED_SSL as u16 {
+@@ -4360,7 +4376,8 @@ pub async fn proxy<D: IoDeviceTrait>(
+     ws_event_tx: BroadcastSender<ServerEvent>,
+ ) -> Result<()> {
+     let cfg = config.read().await.clone();
+-    let passthrough = !cfg.mitm || cfg.runtime_mitm_failed;
++    // without the "mitm" feature there is no TLS code: always passthrough
++    let passthrough = !cfg!(feature = "mitm") || !cfg.mitm || cfg.runtime_mitm_failed;
+     let hex_requested = cfg.hexdump_level;
+ 
+     // in full_frames/passthrough mode we only directly pass packets from one endpoint to the other
+@@ -4462,725 +4479,742 @@ pub async fn proxy<D: IoDeviceTrait>(
+         return Ok(());
+     }
+ 
+-    let tls_backend = TlsBackend::from_config(&cfg.tls_backend);
+-    let (mut ssl_conn, mut mem_buf) = match crate::ssl::ssl_builder(
+-        tls_backend,
+-        proxy_type,
+-        KEYS_PATH,
+-    ) {
+-        Ok(s) => s,
+-        Err(e) => {
+-            error!(
++    #[cfg(not(feature = "mitm"))]
++    return Ok(());
++
++    #[cfg(feature = "mitm")]
++    {
++        let tls_backend = TlsBackend::from_config(&cfg.tls_backend);
++        let (mut ssl_conn, mut mem_buf) = match crate::ssl::ssl_builder(
++            tls_backend,
++            proxy_type,
++            KEYS_PATH,
++        ) {
++            Ok(s) => s,
++            Err(e) => {
++                error!(
+                 "{} 🔴 SSL/certificate problem ({}), falling back to <yellow>passthrough</> (MITM off) for the rest of this boot",
+                 get_name(proxy_type),
+                 e
+             );
+-            config.write().await.runtime_mitm_failed = true;
+-            return Err(e);
+-        }
+-    };
+-
+-    // initial phase: passing version and doing SSL handshake
+-    // for both HU and MD
+-    if proxy_type == ProxyType::HeadUnit {
+-        // waiting for initial version frame (HU is starting transmission)
+-        let mut pkt = rxr.recv().await.ok_or("reader channel hung up")?;
+-        maybe_override_raw_control_protocol_version(proxy_type, "HU rxr -> MD tx", &mut pkt, &cfg);
+-        let _ = pkt_debug(
+-            proxy_type,
+-            HexdumpLevel::DecryptedInput, // the packet is not encrypted
+-            hex_requested,
+-            &pkt,
+-            &cfg,
+-            None,
+-        )
+-        .await;
+-        // sending to the MD
+-        tx.send(pkt).await?;
+-        // waiting for MD reply
+-        let mut pkt = rx.recv().await.ok_or("rx channel hung up")?;
+-        maybe_override_raw_control_protocol_version(proxy_type, "MD rx -> HU tx", &mut pkt, &cfg);
+-        // sending reply back to the HU
+-        let _ = pkt_debug(
+-            proxy_type,
+-            HexdumpLevel::RawOutput,
+-            hex_requested,
+-            &pkt,
+-            &cfg,
+-            None,
+-        )
+-        .await;
+-        pkt.transmit(&mut device)
+-            .await
+-            .with_context(|| format!("proxy/{}: transmit failed", get_name(proxy_type)))?;
++                config.write().await.runtime_mitm_failed = true;
++                return Err(e);
++            }
++        };
+ 
+-        // doing SSL handshake
+-        let mut step: u32 = 0;
+-        loop {
+-            let pkt = rxr.recv().await.ok_or("reader channel hung up")?;
++        // initial phase: passing version and doing SSL handshake
++        // for both HU and MD
++        if proxy_type == ProxyType::HeadUnit {
++            // waiting for initial version frame (HU is starting transmission)
++            let mut pkt = rxr.recv().await.ok_or("reader channel hung up")?;
++            maybe_override_raw_control_protocol_version(
++                proxy_type,
++                "HU rxr -> MD tx",
++                &mut pkt,
++                &cfg,
++            );
+             let _ = pkt_debug(
+                 proxy_type,
+-                HexdumpLevel::RawInput,
++                HexdumpLevel::DecryptedInput, // the packet is not encrypted
+                 hex_requested,
+                 &pkt,
+                 &cfg,
+                 None,
+             )
+             .await;
+-            pkt.ssl_decapsulate_write(&mut mem_buf).await?;
+-            match ssl_conn.process(&mut mem_buf) {
+-                Err(e) => {
+-                    error!(
+-                        "{} 🔴 SSL/certificate problem during handshake ({}), falling back to <yellow>passthrough</> (MITM off) for the rest of this boot",
+-                        get_name(proxy_type),
+-                        e
+-                    );
+-                    config.write().await.runtime_mitm_failed = true;
+-                    return Err(Box::new(e));
+-                }
+-                Ok(still_handshaking) => {
+-                    step += 1;
+-                    info!(
+-                        "{} 🔒 stage #{}: SSL handshake: {}",
+-                        get_name(proxy_type),
+-                        step,
+-                        ssl_conn.state_string(),
+-                    );
+-                    if !still_handshaking {
+-                        info!(
+-                            "{} 🔒 SSL init complete, negotiated cipher: <b><blue>{}</>",
+-                            get_name(proxy_type),
+-                            ssl_conn.cipher_suite(),
+-                        );
+-                    }
+-                }
+-            }
+-            let outgoing = mem_buf.drain_outgoing();
+-            if !outgoing.is_empty() {
+-                let pkt = ssl_encapsulate(outgoing);
++            // sending to the MD
++            tx.send(pkt).await?;
++            // waiting for MD reply
++            let mut pkt = rx.recv().await.ok_or("rx channel hung up")?;
++            maybe_override_raw_control_protocol_version(
++                proxy_type,
++                "MD rx -> HU tx",
++                &mut pkt,
++                &cfg,
++            );
++            // sending reply back to the HU
++            let _ = pkt_debug(
++                proxy_type,
++                HexdumpLevel::RawOutput,
++                hex_requested,
++                &pkt,
++                &cfg,
++                None,
++            )
++            .await;
++            pkt.transmit(&mut device)
++                .await
++                .with_context(|| format!("proxy/{}: transmit failed", get_name(proxy_type)))?;
++
++            // doing SSL handshake
++            let mut step: u32 = 0;
++            loop {
++                let pkt = rxr.recv().await.ok_or("reader channel hung up")?;
+                 let _ = pkt_debug(
+                     proxy_type,
+-                    HexdumpLevel::RawOutput,
++                    HexdumpLevel::RawInput,
+                     hex_requested,
+                     &pkt,
+                     &cfg,
+                     None,
+                 )
+                 .await;
+-                pkt.transmit(&mut device)
+-                    .await
+-                    .with_context(|| format!("proxy/{}: transmit failed", get_name(proxy_type)))?;
+-            }
+-            if !ssl_conn.is_handshaking() {
+-                break;
+-            }
+-        }
+-    } else if proxy_type == ProxyType::MobileDevice {
+-        // expecting version request from the HU here...
+-        let mut pkt = rx.recv().await.ok_or("rx channel hung up")?;
+-        maybe_override_raw_control_protocol_version(
+-            proxy_type,
+-            "HU rx -> MD endpoint",
+-            &mut pkt,
+-            &cfg,
+-        );
+-        // sending to the MD
+-        let _ = pkt_debug(
+-            proxy_type,
+-            HexdumpLevel::RawOutput,
+-            hex_requested,
+-            &pkt,
+-            &cfg,
+-            None,
+-        )
+-        .await;
+-        pkt.transmit(&mut device)
+-            .await
+-            .with_context(|| format!("proxy/{}: transmit failed", get_name(proxy_type)))?;
+-        // waiting for MD reply
+-        let mut pkt = rxr.recv().await.ok_or("reader channel hung up")?;
+-        maybe_override_raw_control_protocol_version(
+-            proxy_type,
+-            "MD endpoint -> HU tx",
+-            &mut pkt,
+-            &cfg,
+-        );
+-        let _ = pkt_debug(
+-            proxy_type,
+-            HexdumpLevel::DecryptedInput, // the packet is not encrypted
+-            hex_requested,
+-            &pkt,
+-            &cfg,
+-            None,
+-        )
+-        .await;
+-        // sending reply back to the HU
+-        tx.send(pkt).await?;
+-
+-        // doing SSL handshake
+-        let mut step: u32 = 0;
+-        loop {
+-            match ssl_conn.process(&mut mem_buf) {
+-                Err(e) => {
+-                    error!(
++                pkt.ssl_decapsulate_write(&mut mem_buf).await?;
++                match ssl_conn.process(&mut mem_buf) {
++                    Err(e) => {
++                        error!(
+                         "{} 🔴 SSL/certificate problem during handshake ({}), falling back to <yellow>passthrough</> (MITM off) for the rest of this boot",
+                         get_name(proxy_type),
+                         e
+                     );
+-                    config.write().await.runtime_mitm_failed = true;
+-                    return Err(Box::new(e));
+-                }
+-                Ok(still_handshaking) => {
+-                    step += 1;
+-                    info!(
+-                        "{} 🔒 stage #{}: SSL handshake: {}",
+-                        get_name(proxy_type),
+-                        step,
+-                        ssl_conn.state_string(),
+-                    );
+-                    if !still_handshaking {
++                        config.write().await.runtime_mitm_failed = true;
++                        return Err(Box::new(e));
++                    }
++                    Ok(still_handshaking) => {
++                        step += 1;
+                         info!(
+-                            "{} 🔒 SSL init complete, negotiated cipher: <b><blue>{}</>",
++                            "{} 🔒 stage #{}: SSL handshake: {}",
+                             get_name(proxy_type),
+-                            ssl_conn.cipher_suite(),
++                            step,
++                            ssl_conn.state_string(),
+                         );
++                        if !still_handshaking {
++                            info!(
++                                "{} 🔒 SSL init complete, negotiated cipher: <b><blue>{}</>",
++                                get_name(proxy_type),
++                                ssl_conn.cipher_suite(),
++                            );
++                        }
+                     }
+                 }
++                let outgoing = mem_buf.drain_outgoing();
++                if !outgoing.is_empty() {
++                    let pkt = ssl_encapsulate(outgoing);
++                    let _ = pkt_debug(
++                        proxy_type,
++                        HexdumpLevel::RawOutput,
++                        hex_requested,
++                        &pkt,
++                        &cfg,
++                        None,
++                    )
++                    .await;
++                    pkt.transmit(&mut device).await.with_context(|| {
++                        format!("proxy/{}: transmit failed", get_name(proxy_type))
++                    })?;
++                }
++                if !ssl_conn.is_handshaking() {
++                    break;
++                }
+             }
+-            let outgoing = mem_buf.drain_outgoing();
+-            if !outgoing.is_empty() {
+-                let pkt = ssl_encapsulate(outgoing);
+-                let _ = pkt_debug(
+-                    proxy_type,
+-                    HexdumpLevel::RawOutput,
+-                    hex_requested,
+-                    &pkt,
+-                    &cfg,
+-                    None,
+-                )
+-                .await;
+-                pkt.transmit(&mut device)
+-                    .await
+-                    .with_context(|| format!("proxy/{}: transmit failed", get_name(proxy_type)))?;
+-            }
+-            if !ssl_conn.is_handshaking() {
+-                break;
+-            }
+-            let pkt = rxr.recv().await.ok_or("reader channel hung up")?;
++        } else if proxy_type == ProxyType::MobileDevice {
++            // expecting version request from the HU here...
++            let mut pkt = rx.recv().await.ok_or("rx channel hung up")?;
++            maybe_override_raw_control_protocol_version(
++                proxy_type,
++                "HU rx -> MD endpoint",
++                &mut pkt,
++                &cfg,
++            );
++            // sending to the MD
+             let _ = pkt_debug(
+                 proxy_type,
+-                HexdumpLevel::RawInput,
++                HexdumpLevel::RawOutput,
+                 hex_requested,
+                 &pkt,
+                 &cfg,
+                 None,
+             )
+             .await;
+-            pkt.ssl_decapsulate_write(&mut mem_buf).await?;
+-        }
+-    }
+-
+-    // main data processing/transfer loop
+-    let mut ctx = ModifyContext {
+-        sensor_channel: None,
+-        sensors: None,
+-        input_channel: None,
+-        nav_channel: None,
+-        audio_channels: vec![],
+-        ev_tx,
+-        hu_tx,
+-        hu_input_state: HuInputState::default(),
+-        media_sinks,
+-        shared_media_channels,
+-        media_tap_endpoints,
+-        media_dump_base_port: cfg.media_dump_base_port,
+-        media_wait_for_live_idr: cfg.media_wait_for_live_idr,
+-        media_channels: HashMap::new(),
+-        media_fragments: HashMap::new(),
+-        map_album_art_injector: MapAlbumArtInjector::default(),
+-        hu_service_ids: HashSet::new(),
+-        injected_service_ids: HashSet::new(),
+-        injected_channels: HashSet::new(),
+-        injected_nav_channel: None,
+-        injected_nav_seen: HashSet::new(),
+-        injected_bluetooth_channel: None,
+-        bt_real_hu_passthrough_channel_open: false,
+-        injected_media_display: HashMap::new(),
+-        injected_media_profile_ids: HashMap::new(),
+-        injected_media_state: HashMap::new(),
+-        injected_media_connect_gen: HashMap::new(),
+-        real_video_channels: HashMap::new(),
+-        real_video_connect_gen: HashMap::new(),
+-        real_video_hu_focus: HashMap::new(),
+-        real_video_last_toggle: HashMap::new(),
+-        injected_media_had_tap_client: HashMap::new(),
+-        map_album_art_h264_virtual_taps: HashMap::new(),
+-        vendor_service_ids: HashSet::new(),
+-        vendor_channel_states: HashMap::new(),
+-        vendor_topic_event_bridges: HashMap::new(),
+-        debug_channel_kinds: HashMap::from([(0, PacketDebugServiceKind::Control)]),
+-        pkt_debug_full_frames: HashMap::new(),
+-    };
+-    let mut focus_poll = tokio::time::interval(Duration::from_millis(100));
+-    focus_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+-    focus_poll.tick().await;
+-
+-    // map_album_art_source=rust_h264 stores artwork from an async decoder worker.
+-    // The PNG can appear after the media packet that triggered decode has already
+-    // crossed the normal MD -> HU safe-boundary emit point. Poll lightly so the
+-    // first captured frame can be advertised even before a real song metadata
+-    // packet arrives.
+-    let mut map_album_art_h264_poll = tokio::time::interval(Duration::from_millis(250));
+-    map_album_art_h264_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+-    map_album_art_h264_poll.tick().await;
+-
+-    let mut ssl_trace_seq: u64 = 0;
+-    let mut ssl_trace_ring: VecDeque<String> = VecDeque::with_capacity(SSL_PACKET_TRACE_RING_CAP);
+-    let mut ssl_trace_media_throttle: HashMap<String, u128> = HashMap::new();
+-
+-    loop {
+-        tokio::select! {
+-        // handling data from opposite device's thread, which needs to be transmitted
+-        Some(mut pkt) = rx.recv() => {
+-            if proxy_type == ProxyType::HeadUnit {
+-                maybe_emit_pending_injected_focus(proxy_type, &mut ctx, &cfg, &tx)?;
+-            }
+-
+-            // Keep injected-only channels invisible to HU.
+-            if proxy_type == ProxyType::HeadUnit
+-                && pkt.channel != 0
+-                && ctx.injected_channels.contains(&pkt.channel)
+-            {
+-                // Only FIRST/standalone frames carry a real control message-id header;
+-                // MIDDLE/LAST media fragments are raw continuation bytes and must not
+-                // be misread as control messages here.
+-                let raw_msg_id = if (pkt.flags & _CONTROL) == _CONTROL {
+-                    pkt.payload
+-                        .get(0..2)
+-                        .map(|bytes| u16::from_be_bytes([bytes[0], bytes[1]]))
+-                } else {
+-                    None
+-                };
+-
+-                if let Some(action) = bt_maybe_handle_real_hu_passthrough_packet(
+-                    proxy_type,
+-                    &mut pkt,
+-                    &mut ctx,
+-                    &cfg,
+-                )? {
+-                    match action {
+-                        PacketAction::SendBack => tx.send(pkt).await?,
+-                        PacketAction::Drop => {}
+-                        PacketAction::Forward | PacketAction::Replace(_) => {}
+-                    }
+-                    continue;
+-                }
+-
+-                // Service-channel CHANNEL_OPEN_REQUESTs for injected services are sent on
+-                // the service channel itself (for example 0x08/0x0a), not always on channel 0.
+-                // Keep the synthetic service hidden from the real HU, but answer the phone
+-                // locally with CHANNEL_OPEN_RESPONSE. Otherwise the request falls through to
+-                // injected media emulation and can be mistaken for a media/data message, which
+-                // leaves Gearhead stuck during startup.
+-                if raw_msg_id == Some(MESSAGE_CHANNEL_OPEN_REQUEST as u16) {
+-                    let service_id = pkt
+-                        .payload
+-                        .get(2..)
+-                        .and_then(|data| ChannelOpenRequest::parse_from_bytes(data).ok())
+-                        .map(|req| req.service_id() as u8)
+-                        .unwrap_or(pkt.channel);
+-
+-                    let mut response = ChannelOpenResponse::new();
+-                    response.set_status(MessageStatus::STATUS_SUCCESS);
+-                    let payload = response.write_to_bytes()?;
+-                    pkt = build_control_reply_on_channel(
+-                        pkt.channel,
+-                        MESSAGE_CHANNEL_OPEN_RESPONSE,
+-                        payload,
+-                    );
++            pkt.transmit(&mut device)
++                .await
++                .with_context(|| format!("proxy/{}: transmit failed", get_name(proxy_type)))?;
++            // waiting for MD reply
++            let mut pkt = rxr.recv().await.ok_or("reader channel hung up")?;
++            maybe_override_raw_control_protocol_version(
++                proxy_type,
++                "MD endpoint -> HU tx",
++                &mut pkt,
++                &cfg,
++            );
++            let _ = pkt_debug(
++                proxy_type,
++                HexdumpLevel::DecryptedInput, // the packet is not encrypted
++                hex_requested,
++                &pkt,
++                &cfg,
++                None,
++            )
++            .await;
++            // sending reply back to the HU
++            tx.send(pkt).await?;
+ 
+-                    info!(
+-                        "{} <yellow>transparency:</> synthesized CHANNEL_OPEN_RESPONSE for injected channel <b>{:#04x}</> service_id=<b>{}</>; HU path suppressed",
++            // doing SSL handshake
++            let mut step: u32 = 0;
++            loop {
++                match ssl_conn.process(&mut mem_buf) {
++                    Err(e) => {
++                        error!(
++                        "{} 🔴 SSL/certificate problem during handshake ({}), falling back to <yellow>passthrough</> (MITM off) for the rest of this boot",
+                         get_name(proxy_type),
+-                        pkt.channel,
+-                        service_id
++                        e
+                     );
+-
+-                    let channel = pkt.channel;
+-                    tx.send(pkt).await?;
+-
+-                    // A real cluster HU sends INSTRUMENT_CLUSTER_START after opening the channel;
+-                    // nav apps (CarNavigationStatusManager onStart) only send status after it.
+-                    if ctx.injected_nav_channel == Some(channel) {
+-                        let id = NavigationStatusMessageId::INSTRUMENT_CLUSTER_START as u16;
+-                        let mut payload = vec![(id >> 8) as u8, (id & 0xff) as u8];
+-                        payload.extend(NavigationStatusStart::new().write_to_bytes()?);
+-                        tx.send(Packet {
+-                            channel,
+-                            flags: ENCRYPTED | FRAME_TYPE_FIRST | FRAME_TYPE_LAST,
+-                            final_length: None,
+-                            payload,
+-                        })
+-                        .await?;
++                        config.write().await.runtime_mitm_failed = true;
++                        return Err(Box::new(e));
++                    }
++                    Ok(still_handshaking) => {
++                        step += 1;
+                         info!(
+-                            "{} <yellow>transparency:</> sent INSTRUMENT_CLUSTER_START on injected navigation channel <b>{:#04x}</>",
++                            "{} 🔒 stage #{}: SSL handshake: {}",
+                             get_name(proxy_type),
+-                            channel
++                            step,
++                            ssl_conn.state_string(),
+                         );
++                        if !still_handshaking {
++                            info!(
++                                "{} 🔒 SSL init complete, negotiated cipher: <b><blue>{}</>",
++                                get_name(proxy_type),
++                                ssl_conn.cipher_suite(),
++                            );
++                        }
+                     }
+-                    continue;
+                 }
++                let outgoing = mem_buf.drain_outgoing();
++                if !outgoing.is_empty() {
++                    let pkt = ssl_encapsulate(outgoing);
++                    let _ = pkt_debug(
++                        proxy_type,
++                        HexdumpLevel::RawOutput,
++                        hex_requested,
++                        &pkt,
++                        &cfg,
++                        None,
++                    )
++                    .await;
++                    pkt.transmit(&mut device).await.with_context(|| {
++                        format!("proxy/{}: transmit failed", get_name(proxy_type))
++                    })?;
++                }
++                if !ssl_conn.is_handshaking() {
++                    break;
++                }
++                let pkt = rxr.recv().await.ok_or("reader channel hung up")?;
++                let _ = pkt_debug(
++                    proxy_type,
++                    HexdumpLevel::RawInput,
++                    hex_requested,
++                    &pkt,
++                    &cfg,
++                    None,
++                )
++                .await;
++                pkt.ssl_decapsulate_write(&mut mem_buf).await?;
++            }
++        }
+ 
+-                if ctx.injected_media_display.contains_key(&pkt.channel) {
+-                    let had_fragment_state = ctx.media_fragments.contains_key(&pkt.channel);
+-                    // Injected media packets were already tapped on the MobileDevice ingress path.
+-                    // Reassemble here only so ACK synthesis can track whole media messages.
+-                    let reassembled_frame = reassemble_media_packet(&mut ctx.media_fragments, &pkt);
++        // main data processing/transfer loop
++        let mut ctx = ModifyContext {
++            sensor_channel: None,
++            sensors: None,
++            input_channel: None,
++            nav_channel: None,
++            audio_channels: vec![],
++            ev_tx,
++            hu_tx,
++            hu_input_state: HuInputState::default(),
++            media_sinks,
++            shared_media_channels,
++            media_tap_endpoints,
++            media_dump_base_port: cfg.media_dump_base_port,
++            media_wait_for_live_idr: cfg.media_wait_for_live_idr,
++            media_channels: HashMap::new(),
++            media_fragments: HashMap::new(),
++            map_album_art_injector: MapAlbumArtInjector::default(),
++            hu_service_ids: HashSet::new(),
++            injected_service_ids: HashSet::new(),
++            injected_channels: HashSet::new(),
++            injected_nav_channel: None,
++            injected_nav_seen: HashSet::new(),
++            injected_bluetooth_channel: None,
++            bt_real_hu_passthrough_channel_open: false,
++            injected_media_display: HashMap::new(),
++            injected_media_profile_ids: HashMap::new(),
++            injected_media_state: HashMap::new(),
++            injected_media_connect_gen: HashMap::new(),
++            real_video_channels: HashMap::new(),
++            real_video_connect_gen: HashMap::new(),
++            real_video_hu_focus: HashMap::new(),
++            real_video_last_toggle: HashMap::new(),
++            injected_media_had_tap_client: HashMap::new(),
++            map_album_art_h264_virtual_taps: HashMap::new(),
++            vendor_service_ids: HashSet::new(),
++            vendor_channel_states: HashMap::new(),
++            vendor_topic_event_bridges: HashMap::new(),
++            debug_channel_kinds: HashMap::from([(0, PacketDebugServiceKind::Control)]),
++            pkt_debug_full_frames: HashMap::new(),
++        };
++        let mut focus_poll = tokio::time::interval(Duration::from_millis(100));
++        focus_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
++        focus_poll.tick().await;
++
++        // map_album_art_source=rust_h264 stores artwork from an async decoder worker.
++        // The PNG can appear after the media packet that triggered decode has already
++        // crossed the normal MD -> HU safe-boundary emit point. Poll lightly so the
++        // first captured frame can be advertised even before a real song metadata
++        // packet arrives.
++        let mut map_album_art_h264_poll = tokio::time::interval(Duration::from_millis(250));
++        map_album_art_h264_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
++        map_album_art_h264_poll.tick().await;
++
++        let mut ssl_trace_seq: u64 = 0;
++        let mut ssl_trace_ring: VecDeque<String> =
++            VecDeque::with_capacity(SSL_PACKET_TRACE_RING_CAP);
++        let mut ssl_trace_media_throttle: HashMap<String, u128> = HashMap::new();
+ 
+-                    if emulate_injected_media_packet(
++        loop {
++            tokio::select! {
++            // handling data from opposite device's thread, which needs to be transmitted
++            Some(mut pkt) = rx.recv() => {
++                if proxy_type == ProxyType::HeadUnit {
++                    maybe_emit_pending_injected_focus(proxy_type, &mut ctx, &cfg, &tx)?;
++                }
++
++                // Keep injected-only channels invisible to HU.
++                if proxy_type == ProxyType::HeadUnit
++                    && pkt.channel != 0
++                    && ctx.injected_channels.contains(&pkt.channel)
++                {
++                    // Only FIRST/standalone frames carry a real control message-id header;
++                    // MIDDLE/LAST media fragments are raw continuation bytes and must not
++                    // be misread as control messages here.
++                    let raw_msg_id = if (pkt.flags & _CONTROL) == _CONTROL {
++                        pkt.payload
++                            .get(0..2)
++                            .map(|bytes| u16::from_be_bytes([bytes[0], bytes[1]]))
++                    } else {
++                        None
++                    };
++
++                    if let Some(action) = bt_maybe_handle_real_hu_passthrough_packet(
+                         proxy_type,
+                         &mut pkt,
+                         &mut ctx,
+-                        reassembled_frame.as_deref(),
+-                        had_fragment_state,
++                        &cfg,
+                     )? {
+-                        debug!(
+-                            "{} synthesized injected media reply on channel <b>{:#04x}</>",
+-                            get_name(proxy_type),
+-                            pkt.channel
++                        match action {
++                            PacketAction::SendBack => tx.send(pkt).await?,
++                            PacketAction::Drop => {}
++                            PacketAction::Forward | PacketAction::Replace(_) => {}
++                        }
++                        continue;
++                    }
++
++                    // Service-channel CHANNEL_OPEN_REQUESTs for injected services are sent on
++                    // the service channel itself (for example 0x08/0x0a), not always on channel 0.
++                    // Keep the synthetic service hidden from the real HU, but answer the phone
++                    // locally with CHANNEL_OPEN_RESPONSE. Otherwise the request falls through to
++                    // injected media emulation and can be mistaken for a media/data message, which
++                    // leaves Gearhead stuck during startup.
++                    if raw_msg_id == Some(MESSAGE_CHANNEL_OPEN_REQUEST as u16) {
++                        let service_id = pkt
++                            .payload
++                            .get(2..)
++                            .and_then(|data| ChannelOpenRequest::parse_from_bytes(data).ok())
++                            .map(|req| req.service_id() as u8)
++                            .unwrap_or(pkt.channel);
++
++                        let mut response = ChannelOpenResponse::new();
++                        response.set_status(MessageStatus::STATUS_SUCCESS);
++                        let payload = response.write_to_bytes()?;
++                        pkt = build_control_reply_on_channel(
++                            pkt.channel,
++                            MESSAGE_CHANNEL_OPEN_RESPONSE,
++                            payload,
+                         );
+-                        tx.send(pkt).await?;
+ 
+-                        maybe_emit_pending_injected_focus(proxy_type, &mut ctx, &cfg, &tx)?;
++                        info!(
++                            "{} <yellow>transparency:</> synthesized CHANNEL_OPEN_RESPONSE for injected channel <b>{:#04x}</> service_id=<b>{}</>; HU path suppressed",
++                            get_name(proxy_type),
++                            pkt.channel,
++                            service_id
++                        );
+ 
+-                        continue;
+-                    }
+-                }
++                        let channel = pkt.channel;
++                        tx.send(pkt).await?;
+ 
+-                // Synthetic navigation channel: let pkt_modify_hook see whole messages
+-                // (VehicleEnergyForecast -> websocket, WASM navigation hooks), then drop.
+-                if ctx.injected_nav_channel == Some(pkt.channel) {
+-                    let first_id = (pkt.flags & FRAME_TYPE_FIRST != 0)
+-                        .then(|| pkt.payload.get(0..2))
+-                        .flatten()
+-                        .map(|b| u16::from_be_bytes([b[0], b[1]]));
+-                    if let Some(id) = first_id {
+-                        if ctx.injected_nav_seen.insert(id) {
++                        // A real cluster HU sends INSTRUMENT_CLUSTER_START after opening the channel;
++                        // nav apps (CarNavigationStatusManager onStart) only send status after it.
++                        if ctx.injected_nav_channel == Some(channel) {
++                            let id = NavigationStatusMessageId::INSTRUMENT_CLUSTER_START as u16;
++                            let mut payload = vec![(id >> 8) as u8, (id & 0xff) as u8];
++                            payload.extend(NavigationStatusStart::new().write_to_bytes()?);
++                            tx.send(Packet {
++                                channel,
++                                flags: ENCRYPTED | FRAME_TYPE_FIRST | FRAME_TYPE_LAST,
++                                final_length: None,
++                                payload,
++                            })
++                            .await?;
+                             info!(
+-                                "{} injected navigation channel: first {} (0x{:04X}), {} bytes",
++                                "{} <yellow>transparency:</> sent INSTRUMENT_CLUSTER_START on injected navigation channel <b>{:#04x}</>",
+                                 get_name(proxy_type),
+-                                ssl_trace_navigation_msg_name(id),
+-                                id,
+-                                pkt.payload.len()
++                                channel
+                             );
+                         }
++                        continue;
+                     }
+-                    if pkt.flags & FRAME_TYPE_MASK == FRAME_TYPE_MASK {
+-                        let _ = pkt_modify_hook(
++
++                    if ctx.injected_media_display.contains_key(&pkt.channel) {
++                        let had_fragment_state = ctx.media_fragments.contains_key(&pkt.channel);
++                        // Injected media packets were already tapped on the MobileDevice ingress path.
++                        // Reassemble here only so ACK synthesis can track whole media messages.
++                        let reassembled_frame = reassemble_media_packet(&mut ctx.media_fragments, &pkt);
++
++                        if emulate_injected_media_packet(
+                             proxy_type,
+-                            PacketFlow::ToEndpoint,
+                             &mut pkt,
+                             &mut ctx,
+-                            false,
+-                            sensor_channel.clone(),
+-                            input_channel.clone(),
+-                            last_battery.clone(),
+-                            last_speed.clone(),
+-                            last_service_discovery_response.clone(),
+-                            &cfg,
+-                            &mut config,
+-                            script_registry.clone(),
+-                            ws_event_tx.clone()
+-                        )
+-                        .await?;
+-                    } else {
+-                        debug!(
+-                            "{} injected navigation channel: skipping fragmented frame flags={:#04x}",
+-                            get_name(proxy_type),
+-                            pkt.flags
+-                        );
+-                    }
+-                    continue;
+-                }
++                            reassembled_frame.as_deref(),
++                            had_fragment_state,
++                        )? {
++                            debug!(
++                                "{} synthesized injected media reply on channel <b>{:#04x}</>",
++                                get_name(proxy_type),
++                                pkt.channel
++                            );
++                            tx.send(pkt).await?;
+ 
+-                let msg_id = raw_msg_id
+-                    .map(|id| format!("0x{:04X}", id))
+-                    .unwrap_or_else(|| "none".to_string());
++                            maybe_emit_pending_injected_focus(proxy_type, &mut ctx, &cfg, &tx)?;
+ 
+-                debug!(
+-                    "{} dropping injected channel packet towards HU on channel <b>{:#04x}</> message_id={}",
+-                    get_name(proxy_type),
+-                    pkt.channel,
+-                    msg_id
+-                );
+-                continue;
+-            }
++                            continue;
++                        }
++                    }
+ 
+-            let action = pkt_modify_hook(
+-                proxy_type,
+-                PacketFlow::ToEndpoint,
+-                &mut pkt,
+-                &mut ctx,
+-                false,
+-                sensor_channel.clone(),
+-                input_channel.clone(),
+-                last_battery.clone(),
+-                last_speed.clone(),
+-                last_service_discovery_response.clone(),
+-                &cfg,
+-                &mut config,
+-                script_registry.clone(),
+-                ws_event_tx.clone()
+-            )
+-            .await?;
+-            let _ = pkt_debug_with_full_frame(
+-                proxy_type,
+-                HexdumpLevel::DecryptedOutput,
+-                hex_requested,
+-                &pkt,
+-                &cfg,
+-                &mut ctx,
+-            )
+-            .await;
+-            ssl_trace_record_packet(
+-                proxy_type,
+-                "dec->endpoint",
+-                &pkt,
+-                Some(&ctx.debug_channel_kinds),
+-                &mut ssl_trace_seq,
+-                &mut ssl_trace_ring,
+-                &mut ssl_trace_media_throttle,
+-                false,
+-            );
++                    // Synthetic navigation channel: let pkt_modify_hook see whole messages
++                    // (VehicleEnergyForecast -> websocket, WASM navigation hooks), then drop.
++                    if ctx.injected_nav_channel == Some(pkt.channel) {
++                        let first_id = (pkt.flags & FRAME_TYPE_FIRST != 0)
++                            .then(|| pkt.payload.get(0..2))
++                            .flatten()
++                            .map(|b| u16::from_be_bytes([b[0], b[1]]));
++                        if let Some(id) = first_id {
++                            if ctx.injected_nav_seen.insert(id) {
++                                info!(
++                                    "{} injected navigation channel: first {} (0x{:04X}), {} bytes",
++                                    get_name(proxy_type),
++                                    ssl_trace_navigation_msg_name(id),
++                                    id,
++                                    pkt.payload.len()
++                                );
++                            }
++                        }
++                        if pkt.flags & FRAME_TYPE_MASK == FRAME_TYPE_MASK {
++                            let _ = pkt_modify_hook(
++                                proxy_type,
++                                PacketFlow::ToEndpoint,
++                                &mut pkt,
++                                &mut ctx,
++                                false,
++                                sensor_channel.clone(),
++                                input_channel.clone(),
++                                last_battery.clone(),
++                                last_speed.clone(),
++                                last_service_discovery_response.clone(),
++                                &cfg,
++                                &mut config,
++                                script_registry.clone(),
++                                ws_event_tx.clone()
++                            )
++                            .await?;
++                        } else {
++                            debug!(
++                                "{} injected navigation channel: skipping fragmented frame flags={:#04x}",
++                                get_name(proxy_type),
++                                pkt.flags
++                            );
++                        }
++                        continue;
++                    }
+ 
+-            match action {
+-                PacketAction::Drop => {
+-                    debug!("{} pkt_modify_hook: packet dropped", get_name(proxy_type));
+-                    ssl_trace_record_packet(
+-                        proxy_type,
+-                        "drop->endpoint",
+-                        &pkt,
+-                        Some(&ctx.debug_channel_kinds),
+-                        &mut ssl_trace_seq,
+-                        &mut ssl_trace_ring,
+-                        &mut ssl_trace_media_throttle,
+-                        true,
+-                    );
+-                }
+-                PacketAction::SendBack => {
+-                    debug!(
+-                        "{} pkt_modify_hook: message has been handled, sending reply packet only...",
+-                        get_name(proxy_type)
+-                    );
+-                    tx.send(pkt).await?;
+-                }
+-                PacketAction::Forward => {
+-                    pkt.encrypt_payload(&mut mem_buf, &mut ssl_conn).await?;
+-                    let _ =
+-                        pkt_debug(proxy_type, HexdumpLevel::RawOutput, hex_requested, &pkt, &cfg, Some(&ctx.debug_channel_kinds)).await;
+-                    ssl_trace_record_packet(
+-                        proxy_type,
+-                        "raw->endpoint",
+-                        &pkt,
+-                        Some(&ctx.debug_channel_kinds),
+-                        &mut ssl_trace_seq,
+-                        &mut ssl_trace_ring,
+-                        &mut ssl_trace_media_throttle,
+-                        false,
+-                    );
+-                    pkt.transmit(&mut device).await.with_context(|| {
+-                        format!("proxy/{}: transmit failed", get_name(proxy_type))
+-                    })?;
++                    let msg_id = raw_msg_id
++                        .map(|id| format!("0x{:04X}", id))
++                        .unwrap_or_else(|| "none".to_string());
+ 
+-                    // Increment byte counters for statistics
+-                    // fixme: compute final_len for precise stats
+-                    bytes_written.fetch_add(HEADER_LENGTH + pkt.payload.len(), Ordering::Relaxed);
+-                }
+-                PacketAction::Replace(packets) => {
+                     debug!(
+-                        "{} pkt_modify_hook: replacing packet with {} packet(s)",
++                        "{} dropping injected channel packet towards HU on channel <b>{:#04x}</> message_id={}",
+                         get_name(proxy_type),
+-                        packets.len()
++                        pkt.channel,
++                        msg_id
+                     );
+-                    for mut out_pkt in packets {
+-                        let _ = pkt_debug_with_full_frame(
+-                            proxy_type,
+-                            HexdumpLevel::DecryptedOutput,
+-                            hex_requested,
+-                            &out_pkt,
+-                            &cfg,
+-                            &mut ctx,
+-                        )
+-                        .await;
++                    continue;
++                }
++
++                let action = pkt_modify_hook(
++                    proxy_type,
++                    PacketFlow::ToEndpoint,
++                    &mut pkt,
++                    &mut ctx,
++                    false,
++                    sensor_channel.clone(),
++                    input_channel.clone(),
++                    last_battery.clone(),
++                    last_speed.clone(),
++                    last_service_discovery_response.clone(),
++                    &cfg,
++                    &mut config,
++                    script_registry.clone(),
++                    ws_event_tx.clone()
++                )
++                .await?;
++                let _ = pkt_debug_with_full_frame(
++                    proxy_type,
++                    HexdumpLevel::DecryptedOutput,
++                    hex_requested,
++                    &pkt,
++                    &cfg,
++                    &mut ctx,
++                )
++                .await;
++                ssl_trace_record_packet(
++                    proxy_type,
++                    "dec->endpoint",
++                    &pkt,
++                    Some(&ctx.debug_channel_kinds),
++                    &mut ssl_trace_seq,
++                    &mut ssl_trace_ring,
++                    &mut ssl_trace_media_throttle,
++                    false,
++                );
++
++                match action {
++                    PacketAction::Drop => {
++                        debug!("{} pkt_modify_hook: packet dropped", get_name(proxy_type));
+                         ssl_trace_record_packet(
+                             proxy_type,
+-                            "dec->endpoint/replace",
+-                            &out_pkt,
++                            "drop->endpoint",
++                            &pkt,
+                             Some(&ctx.debug_channel_kinds),
+                             &mut ssl_trace_seq,
+                             &mut ssl_trace_ring,
+                             &mut ssl_trace_media_throttle,
+-                            false,
++                            true,
+                         );
+-                        out_pkt.encrypt_payload(&mut mem_buf, &mut ssl_conn).await?;
+-                        let _ = pkt_debug(
+-                            proxy_type,
+-                            HexdumpLevel::RawOutput,
+-                            hex_requested,
+-                            &out_pkt,
+-                            &cfg,
+-                            Some(&ctx.debug_channel_kinds),
+-                        )
+-                        .await;
++                    }
++                    PacketAction::SendBack => {
++                        debug!(
++                            "{} pkt_modify_hook: message has been handled, sending reply packet only...",
++                            get_name(proxy_type)
++                        );
++                        tx.send(pkt).await?;
++                    }
++                    PacketAction::Forward => {
++                        pkt.encrypt_payload(&mut mem_buf, &mut ssl_conn).await?;
++                        let _ =
++                            pkt_debug(proxy_type, HexdumpLevel::RawOutput, hex_requested, &pkt, &cfg, Some(&ctx.debug_channel_kinds)).await;
+                         ssl_trace_record_packet(
+                             proxy_type,
+-                            "raw->endpoint/replace",
+-                            &out_pkt,
++                            "raw->endpoint",
++                            &pkt,
+                             Some(&ctx.debug_channel_kinds),
+                             &mut ssl_trace_seq,
+                             &mut ssl_trace_ring,
+                             &mut ssl_trace_media_throttle,
+                             false,
+                         );
+-                        out_pkt.transmit(&mut device).await.with_context(|| {
++                        pkt.transmit(&mut device).await.with_context(|| {
+                             format!("proxy/{}: transmit failed", get_name(proxy_type))
+                         })?;
+-                        bytes_written.fetch_add(
+-                            HEADER_LENGTH + out_pkt.payload.len(),
+-                            Ordering::Relaxed,
++
++                        // Increment byte counters for statistics
++                        // fixme: compute final_len for precise stats
++                        bytes_written.fetch_add(HEADER_LENGTH + pkt.payload.len(), Ordering::Relaxed);
++                    }
++                    PacketAction::Replace(packets) => {
++                        debug!(
++                            "{} pkt_modify_hook: replacing packet with {} packet(s)",
++                            get_name(proxy_type),
++                            packets.len()
+                         );
++                        for mut out_pkt in packets {
++                            let _ = pkt_debug_with_full_frame(
++                                proxy_type,
++                                HexdumpLevel::DecryptedOutput,
++                                hex_requested,
++                                &out_pkt,
++                                &cfg,
++                                &mut ctx,
++                            )
++                            .await;
++                            ssl_trace_record_packet(
++                                proxy_type,
++                                "dec->endpoint/replace",
++                                &out_pkt,
++                                Some(&ctx.debug_channel_kinds),
++                                &mut ssl_trace_seq,
++                                &mut ssl_trace_ring,
++                                &mut ssl_trace_media_throttle,
++                                false,
++                            );
++                            out_pkt.encrypt_payload(&mut mem_buf, &mut ssl_conn).await?;
++                            let _ = pkt_debug(
++                                proxy_type,
++                                HexdumpLevel::RawOutput,
++                                hex_requested,
++                                &out_pkt,
++                                &cfg,
++                                Some(&ctx.debug_channel_kinds),
++                            )
++                            .await;
++                            ssl_trace_record_packet(
++                                proxy_type,
++                                "raw->endpoint/replace",
++                                &out_pkt,
++                                Some(&ctx.debug_channel_kinds),
++                                &mut ssl_trace_seq,
++                                &mut ssl_trace_ring,
++                                &mut ssl_trace_media_throttle,
++                                false,
++                            );
++                            out_pkt.transmit(&mut device).await.with_context(|| {
++                                format!("proxy/{}: transmit failed", get_name(proxy_type))
++                            })?;
++                            bytes_written.fetch_add(
++                                HEADER_LENGTH + out_pkt.payload.len(),
++                                Ordering::Relaxed,
++                            );
++                        }
+                     }
+                 }
+             }
+-        }
+ 
+-        // handling input data from the reader thread
+-        Some(mut pkt) = rxr.recv() => {
+-            let _ = pkt_debug(proxy_type, HexdumpLevel::RawInput, hex_requested, &pkt, &cfg, Some(&ctx.debug_channel_kinds)).await;
+-            ssl_trace_record_packet(
+-                proxy_type,
+-                "raw<-endpoint",
+-                &pkt,
+-                Some(&ctx.debug_channel_kinds),
+-                &mut ssl_trace_seq,
+-                &mut ssl_trace_ring,
+-                &mut ssl_trace_media_throttle,
+-                false,
+-            );
+-            match pkt.decrypt_payload(&mut mem_buf, &mut ssl_conn).await {
+-                Ok(_) => {
+-                    ssl_trace_record_packet(
+-                        proxy_type,
+-                        "dec<-endpoint",
+-                        &pkt,
+-                        Some(&ctx.debug_channel_kinds),
+-                        &mut ssl_trace_seq,
+-                        &mut ssl_trace_ring,
+-                        &mut ssl_trace_media_throttle,
+-                        false,
+-                    );
+-                    let action = pkt_modify_hook(
+-                        proxy_type,
+-                        PacketFlow::FromEndpoint,
+-                        &mut pkt,
+-                        &mut ctx,
+-                        proxy_type == ProxyType::MobileDevice,
+-                        sensor_channel.clone(),
+-                        input_channel.clone(),
+-                        last_battery.clone(),
+-                        last_speed.clone(),
+-                        last_service_discovery_response.clone(),
+-                        &cfg,
+-                        &mut config,
+-                        script_registry.clone(),
+-                        ws_event_tx.clone(),
+-                    )
+-                    .await?;
+-                    let _ = pkt_debug_with_full_frame(
+-                        proxy_type,
+-                        HexdumpLevel::DecryptedInput,
+-                        hex_requested,
+-                        &pkt,
+-                        &cfg,
+-                        &mut ctx,
+-                    )
+-                    .await;
+-                    match action {
+-                        PacketAction::Drop => {}
+-                        PacketAction::SendBack => {
+-                            tx.send(pkt).await?;
+-                        }
+-                        PacketAction::Forward => {
+-                            let emit_pending_metadata_after_forward =
+-                                should_emit_pending_map_album_art_metadata(proxy_type, &pkt, &cfg);
+-
+-                            tx.send(pkt).await?;
+-
+-                            // If REST/companion/rust_h264 updated the album art, re-emit the
+-                            // cached MediaPlaybackMetadata only after forwarding the current
+-                            // complete message. Emitting before the packet (or while the current
+-                            // packet is a FIRST/MIDDLE fragment) can interleave synthetic metadata
+-                            // into an active fragmented stream and upset some HUs/DHU builds.
+-                            if emit_pending_metadata_after_forward {
+-                                if let Some(packets) =
+-                                    ctx.map_album_art_injector.take_pending_metadata_emit(&cfg)
+-                                {
+-                                    debug!(
+-                                        "{} map album art: sending cached MEDIA_PLAYBACK_METADATA after safe boundary ({} packet(s))",
+-                                        get_name(proxy_type),
+-                                        packets.len()
+-                                    );
+-                                    for out_pkt in packets {
+-                                        tx.send(out_pkt).await?;
++            // handling input data from the reader thread
++            Some(mut pkt) = rxr.recv() => {
++                let _ = pkt_debug(proxy_type, HexdumpLevel::RawInput, hex_requested, &pkt, &cfg, Some(&ctx.debug_channel_kinds)).await;
++                ssl_trace_record_packet(
++                    proxy_type,
++                    "raw<-endpoint",
++                    &pkt,
++                    Some(&ctx.debug_channel_kinds),
++                    &mut ssl_trace_seq,
++                    &mut ssl_trace_ring,
++                    &mut ssl_trace_media_throttle,
++                    false,
++                );
++                match pkt.decrypt_payload(&mut mem_buf, &mut ssl_conn).await {
++                    Ok(_) => {
++                        ssl_trace_record_packet(
++                            proxy_type,
++                            "dec<-endpoint",
++                            &pkt,
++                            Some(&ctx.debug_channel_kinds),
++                            &mut ssl_trace_seq,
++                            &mut ssl_trace_ring,
++                            &mut ssl_trace_media_throttle,
++                            false,
++                        );
++                        let action = pkt_modify_hook(
++                            proxy_type,
++                            PacketFlow::FromEndpoint,
++                            &mut pkt,
++                            &mut ctx,
++                            proxy_type == ProxyType::MobileDevice,
++                            sensor_channel.clone(),
++                            input_channel.clone(),
++                            last_battery.clone(),
++                            last_speed.clone(),
++                            last_service_discovery_response.clone(),
++                            &cfg,
++                            &mut config,
++                            script_registry.clone(),
++                            ws_event_tx.clone(),
++                        )
++                        .await?;
++                        let _ = pkt_debug_with_full_frame(
++                            proxy_type,
++                            HexdumpLevel::DecryptedInput,
++                            hex_requested,
++                            &pkt,
++                            &cfg,
++                            &mut ctx,
++                        )
++                        .await;
++                        match action {
++                            PacketAction::Drop => {}
++                            PacketAction::SendBack => {
++                                tx.send(pkt).await?;
++                            }
++                            PacketAction::Forward => {
++                                let emit_pending_metadata_after_forward =
++                                    should_emit_pending_map_album_art_metadata(proxy_type, &pkt, &cfg);
++
++                                tx.send(pkt).await?;
++
++                                // If REST/companion/rust_h264 updated the album art, re-emit the
++                                // cached MediaPlaybackMetadata only after forwarding the current
++                                // complete message. Emitting before the packet (or while the current
++                                // packet is a FIRST/MIDDLE fragment) can interleave synthetic metadata
++                                // into an active fragmented stream and upset some HUs/DHU builds.
++                                if emit_pending_metadata_after_forward {
++                                    if let Some(packets) =
++                                        ctx.map_album_art_injector.take_pending_metadata_emit(&cfg)
++                                    {
++                                        debug!(
++                                            "{} map album art: sending cached MEDIA_PLAYBACK_METADATA after safe boundary ({} packet(s))",
++                                            get_name(proxy_type),
++                                            packets.len()
++                                        );
++                                        for out_pkt in packets {
++                                            tx.send(out_pkt).await?;
++                                        }
+                                     }
+                                 }
+                             }
+-                        }
+-                        PacketAction::Replace(packets) => {
+-                            debug!(
+-                                "{} pkt_modify_hook: replacing inbound packet with {} packet(s)",
+-                                get_name(proxy_type),
+-                                packets.len()
+-                            );
+-                            for out_pkt in packets {
+-                                tx.send(out_pkt).await?;
++                            PacketAction::Replace(packets) => {
++                                debug!(
++                                    "{} pkt_modify_hook: replacing inbound packet with {} packet(s)",
++                                    get_name(proxy_type),
++                                    packets.len()
++                                );
++                                for out_pkt in packets {
++                                    tx.send(out_pkt).await?;
++                                }
+                             }
+                         }
+                     }
+-                }
+-                Err(e) => {
+-                    ssl_trace_record_packet(
+-                        proxy_type,
+-                        "decrypt_error raw<-endpoint",
+-                        &pkt,
+-                        Some(&ctx.debug_channel_kinds),
+-                        &mut ssl_trace_seq,
+-                        &mut ssl_trace_ring,
+-                        &mut ssl_trace_media_throttle,
+-                        true,
+-                    );
+-                    ssl_trace_dump_ring(proxy_type, "decrypt_payload", &ssl_trace_ring);
+-                    error!("decrypt_payload: {:?}", e);
++                    Err(e) => {
++                        ssl_trace_record_packet(
++                            proxy_type,
++                            "decrypt_error raw<-endpoint",
++                            &pkt,
++                            Some(&ctx.debug_channel_kinds),
++                            &mut ssl_trace_seq,
++                            &mut ssl_trace_ring,
++                            &mut ssl_trace_media_throttle,
++                            true,
++                        );
++                        ssl_trace_dump_ring(proxy_type, "decrypt_payload", &ssl_trace_ring);
++                        error!("decrypt_payload: {:?}", e);
++                    }
+                 }
+             }
+-        }
+ 
+-        _ = focus_poll.tick(), if proxy_type == ProxyType::HeadUnit => {
+-            maybe_emit_pending_injected_focus(proxy_type, &mut ctx, &cfg, &tx)?;
+-        }
++            _ = focus_poll.tick(), if proxy_type == ProxyType::HeadUnit => {
++                maybe_emit_pending_injected_focus(proxy_type, &mut ctx, &cfg, &tx)?;
++            }
+ 
+-        _ = map_album_art_h264_poll.tick(), if proxy_type == ProxyType::MobileDevice && crate::map_album_art_h264::is_active(&cfg) => {
+-            if let Some(packets) = ctx.map_album_art_injector.take_pending_metadata_emit(&cfg) {
+-                debug!(
+-                    "{} map album art h264: sending pending MEDIA_PLAYBACK_METADATA from poll ({} packet(s))",
+-                    get_name(proxy_type),
+-                    packets.len()
+-                );
+-                for out_pkt in packets {
+-                    tx.send(out_pkt).await?;
++            _ = map_album_art_h264_poll.tick(), if proxy_type == ProxyType::MobileDevice && crate::map_album_art_h264::is_active(&cfg) => {
++                if let Some(packets) = ctx.map_album_art_injector.take_pending_metadata_emit(&cfg) {
++                    debug!(
++                        "{} map album art h264: sending pending MEDIA_PLAYBACK_METADATA from poll ({} packet(s))",
++                        get_name(proxy_type),
++                        packets.len()
++                    );
++                    for out_pkt in packets {
++                        tx.send(out_pkt).await?;
++                    }
+                 }
+             }
+-        }
++            }
+         }
+     }
+ }
+diff --git a/src/packet_fragment.rs b/src/packet_fragment.rs
+index 81016f3..84bb7fe 100644
+--- a/src/packet_fragment.rs
++++ b/src/packet_fragment.rs
+@@ -1,3 +1,5 @@
++// first-fragment clamping is only used by the MITM path
++#![cfg_attr(not(feature = "mitm"), allow(dead_code))]
+ use crate::mitm::{Packet, FRAME_TYPE_FIRST, FRAME_TYPE_LAST, FRAME_TYPE_MASK};
+ 
+ /// Default first-fragment plaintext payload size observed in AA streams.
+diff --git a/src/proxy.rs b/src/proxy.rs
+index a17fddb..d4e0458 100644
+--- a/src/proxy.rs
++++ b/src/proxy.rs
+@@ -68,6 +68,7 @@ use crate::mitm::endpoint_reader;
+ use crate::mitm::proxy;
+ use crate::mitm::Packet;
+ use crate::mitm::ProxyType;
++#[cfg(feature = "mitm")]
+ use crate::ssl::TlsBackend;
+ use crate::usb_stream;
+ 
+@@ -728,7 +729,12 @@ pub async fn io_loop(
+         // reload new config
+         let config = config.read().await.clone();
+ 
+-        if config.runtime_mitm_failed {
++        if !cfg!(feature = "mitm") {
++            info!(
++                "{} 🔄 running in <b>passthrough</> mode (built without MITM)",
++                NAME
++            );
++        } else if config.runtime_mitm_failed {
+             warn!(
+                 "{} 🔄 running in <yellow>passthrough</> mode: MITM was disabled for the rest of this boot after an earlier SSL/certificate error",
+                 NAME
+@@ -747,6 +753,7 @@ pub async fn io_loop(
+                     NAME
+                 );
+             }
++            #[cfg(feature = "mitm")]
+             info!(
+                 "{} 🔐 running in <b><blue>MITM</> mode (TLS backend: <b><blue>{}</>)",
+                 NAME,
+diff --git a/src/usb_functionfs.rs b/src/usb_functionfs.rs
+index ad9edde..9d396c2 100644
+--- a/src/usb_functionfs.rs
++++ b/src/usb_functionfs.rs
+@@ -33,6 +33,7 @@
+ 
+ use crate::device_info;
+ use crate::ffs_io::{IntoSinkWriter, IntoStreamReader};
++#[cfg(feature = "legacy-usb")]
+ use crate::mtp::mtp_server::MtpServer;
+ use anyhow::{anyhow, Context, Result};
+ use simplelog::*;
+@@ -49,8 +50,9 @@ use tokio_util::io::{SinkWriter, StreamReader};
+ use tokio_util::sync::CancellationToken;
+ use usb_gadget::function::custom::{
+     Custom, Endpoint, EndpointDirection, EndpointReceiver, EndpointSender, Event, Interface,
+-    OsExtCompat, TransferType,
+ };
++#[cfg(feature = "legacy-usb")]
++use usb_gadget::function::custom::{OsExtCompat, TransferType};
+ use usb_gadget::function::msd::Msd;
+ use usb_gadget::{udcs, Class, Config, Gadget, Id, RegGadget, Strings, Udc};
+ 
+@@ -74,7 +76,9 @@ const AOA_ACCESSORY_PID: u16 = 0x2d00;
+ // "legacy" pre-switch stage, so head units that insist on seeing a
+ // default-then-accessory dance get one; a real (if minimal) MTP responder
+ // (`crate::mtp`) is served behind it — see `run_mtp_stage`.
++#[cfg(feature = "legacy-usb")]
+ const MTP_STAGE_VID: u16 = 0x18d1;
++#[cfg(feature = "legacy-usb")]
+ const MTP_STAGE_PID: u16 = 0x4ee1;
+ 
+ /// Default of `usb_gadget_accessory_start_wait_secs`: how long one MTP stage (legacy mode) waits
+@@ -251,6 +255,7 @@ impl ActiveGadget {
+ /// across the whole run of aa-proxy-rs: build it, wait for the head unit
+ /// to complete the AOA handshake, hand the resulting pipes to the proxy,
+ /// tear it down between sessions ("rearm"), repeat.
++#[cfg_attr(not(feature = "legacy-usb"), allow(dead_code))]
+ pub struct FfsGadget {
+     legacy: bool,
+     udc_name: Option<String>,
+@@ -399,6 +404,7 @@ impl FfsGadget {
+         require_accessory_start: bool,
+     ) -> Option<AccessorySession> {
+         let mtp_wait_timeout = Duration::from_secs(accessory_start_wait_secs());
++        #[cfg_attr(not(feature = "legacy-usb"), allow(dead_code))]
+         const MAX_TRIES: u32 = MTP_STAGE_MAX_TRIES;
+         // How long to wait after tearing a failed gadget down before trying
+         // again. Deliberately generous (not just "a moment") — too short a
+@@ -418,6 +424,14 @@ impl FfsGadget {
+         };
+         info!("{} 🔌 USB Manager: using UDC {:?}", NAME, udc.name());
+ 
++        // without the legacy-usb feature there is no MTP stage: accessory gadget directly
++        #[cfg(not(feature = "legacy-usb"))]
++        let _ = (
++            mtp_wait_timeout,
++            require_accessory_start,
++            RETRY_SETTLE_DELAY,
++        );
++        #[cfg(feature = "legacy-usb")]
+         if self.legacy {
+             let mut got_start = false;
+             for try_n in 1..=MAX_TRIES {
+@@ -534,6 +548,7 @@ impl FfsGadget {
+     /// AOA support get one — same behavior as the POC, not just the same
+     /// interface descriptor. Waits for the head unit to send
+     /// `ACCESSORY_START` on ep0.
++    #[cfg(feature = "legacy-usb")]
+     async fn run_mtp_stage(&mut self, udc: &Udc, wait_timeout: Duration) -> Result<()> {
+         let (mtp_ep1, mtp_ep1_dir) = EndpointDirection::host_to_device();
+         let (mtp_ep2, mtp_ep2_dir) = EndpointDirection::device_to_host();
+-- 
+2.43.0
+
