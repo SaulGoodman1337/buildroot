@@ -8,11 +8,13 @@
 #  - the USB device controller towards the car exists (DWC3 gadget probed),
 #  - Bluetooth hci0 exists (hci_bcm + patchram ok).
 # Output: first line = reason when not ok (ab-boot logs it).
-if [ -e /run/ap-failed ]; then
+# AB_CHECK_ROOT: path prefix for the host test (tests/ab-rollback-sim.sh).
+R=${AB_CHECK_ROOT:-}
+if [ -e "$R/run/ap-failed" ]; then
   echo "WLAN-AP fehlgeschlagen (/run/ap-failed, brcmfmac/hostapd)"; exit 1
 fi
-[ -e /run/ap-ready ] || { echo "WLAN-AP noch nicht bereit (/run/ap-ready fehlt, wlan0: $([ -d /sys/class/net/wlan0 ] && echo da || echo fehlt))"; exit 1; }
-set -- /sys/class/udc/*
+[ -e "$R/run/ap-ready" ] || { echo "WLAN-AP noch nicht bereit (/run/ap-ready fehlt, wlan0: $([ -d "$R/sys/class/net/wlan0" ] && echo da || echo fehlt))"; exit 1; }
+set -- "$R"/sys/class/udc/*
 [ -e "$1" ] || { echo "kein USB-Device-Controller (/sys/class/udc leer, DWC3/inno-usb2)"; exit 1; }
-[ -e /sys/class/bluetooth/hci0 ] || { echo "kein Bluetooth hci0 (hci_bcm/BCM4345C0.hcd)"; exit 1; }
+[ -e "$R/sys/class/bluetooth/hci0" ] || { echo "kein Bluetooth hci0 (hci_bcm/BCM4345C0.hcd)"; exit 1; }
 exit 0
