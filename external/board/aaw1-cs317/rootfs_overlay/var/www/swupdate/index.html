@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Dongle-Firmware-Update</title>
+<style>
+:root{color-scheme:light dark}
+body{font:15px/1.4 system-ui,sans-serif;margin:0 auto;max-width:640px;padding:12px}
+h1{font-size:20px}progress{width:100%;height:18px}
+button,input{font:inherit;padding:6px}pre{white-space:pre-wrap;font-size:12px;max-height:300px;overflow:auto;border:1px solid #8884;padding:6px}
+.ok{color:#2a2}.err{color:#d33}
+</style>
+</head>
+<body>
+<h1>Dongle-Firmware-Update</h1>
+<p>Datei <code>aaw1-cs317-dongle-&lt;n&gt;.swu</code> wählen und hochladen. swupdate schreibt die
+<b>inaktive</b> Partition und startet danach neu. Bootet der neue Stand nicht, fällt der Dongle
+automatisch auf den alten zurück. Die Einstellungen bleiben erhalten.</p>
+<input type="file" id="f" accept=".swu">
+<button id="go" onclick="up()">Hochladen</button>
+<p><progress id="p" max="100" value="0"></progress></p>
+<div id="st">bereit</div>
+<pre id="log"></pre>
+<p><a id="back" href="/">Einstellungen</a></p>
+<script>
+const $=id=>document.getElementById(id);
+$("back").href="http://"+location.hostname+"/";
+function log(t){$("log").textContent+=t+"\n";$("log").scrollTop=1e9}
+function st(t,c){$("st").textContent=t;$("st").className=c||""}
+try{const ws=new WebSocket("ws://"+location.host+"/ws");
+ ws.onmessage=e=>{let m;try{m=JSON.parse(e.data)}catch(_){return}
+  if(m.type==="status"){st("Status: "+m.status,m.status==="FAILURE"?"err":m.status==="SUCCESS"?"ok":"");log("status "+m.status)}
+  else if(m.type==="step"){$("p").value=+m.percent||0;st(`Schritt ${m.step}/${m.number}: ${m.name||""} ${m.percent}%`)}
+  else if(m.type==="message"){log(m.text)}
+  else if(m.type==="info"){log(m.source)}}}catch(_){}
+function up(){const f=$("f").files[0];if(!f){st("Keine Datei gewählt","err");return}
+ $("go").disabled=true;const fd=new FormData();fd.append("file",f,f.name);
+ const x=new XMLHttpRequest();x.open("POST","/upload");
+ x.upload.onprogress=e=>{if(e.lengthComputable){$("p").value=Math.round(100*e.loaded/e.total);st("Hochladen "+$("p").value+"%")}};
+ x.onload=()=>{log(x.responseText.trim());if(x.status===200)st("Hochgeladen, wird installiert … danach Neustart","ok");else{st("Fehler "+x.status,"err");$("go").disabled=false}};
+ x.onerror=()=>{st("Verbindung abgebrochen (bei Neustart normal)","err")};x.send(fd)}
+</script>
+</body>
+</html>

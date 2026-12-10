@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Dongle (aa-proxy-rs)</title>
+<style>
+:root{color-scheme:light dark;--b:#8884;--a:#2a7ae2}
+body{font:15px/1.4 system-ui,sans-serif;margin:0 auto;max-width:860px;padding:12px}
+h1{font-size:20px;margin:4px 0}h2{font-size:16px;margin:18px 0 6px}
+section{border:1px solid var(--b);border-radius:8px;padding:10px;margin:10px 0}
+table{border-collapse:collapse;width:100%}td{padding:3px 6px;border-top:1px solid var(--b);vertical-align:top}
+td:first-child{white-space:nowrap;font-family:monospace}
+input,select,button{font:inherit;padding:4px 6px}input[type=text],input[type=number],select{width:100%;box-sizing:border-box}
+button{cursor:pointer;border:1px solid var(--b);border-radius:6px;background:transparent}
+.row{display:flex;gap:8px;flex-wrap:wrap}.muted{opacity:.7;font-size:13px}
+.ok{color:#2a2}.err{color:#d33}pre{white-space:pre-wrap;font-size:12px;max-height:340px;overflow:auto}
+details>summary{cursor:pointer;font-weight:600}
+</style>
+</head>
+<body>
+<h1>AAWireless-Dongle</h1>
+<div id="ver" class="muted">lade …</div>
+
+<section>
+<div class="row">
+<button onclick="act('/restart','AA-Verbindung neu aufbauen?')">AA neu verbinden</button>
+<button onclick="act('/reboot','Dongle neu starten?')">Neustart</button>
+<button onclick="location.href='/download'">Log herunterladen</button>
+<button onclick="location.href='http://'+location.hostname+':8080/'">Firmware-Update</button>
+</div>
+<div id="msg" class="muted"></div>
+</section>
+
+<section><h2>Zustand</h2><table id="sys"></table></section>
+
+<section><h2>Wichtige Einstellungen</h2>
+<p class="muted">Gespeichert wird je Feld sofort in <code>config.toml</code>. Manche Werte gelten erst nach „AA neu verbinden“ oder einem Neustart.</p>
+<table id="main"></table></section>
+
+<section><details><summary>Alle Einstellungen</summary>
+<input type="text" id="filter" placeholder="Filter (Name oder Beschreibung)" oninput="renderAll()">
+<div id="all"></div></details></section>
+
+<section><details><summary>Latenzstatistik</summary><pre id="lat">–</pre></details></section>
+
+<script>
+const MAIN=["mitm","plain_link","plain_link_topic","ssid","wpa_passphrase","band","channel","wifi_channel_width","country_code","usb_gadget_write_transfer_bytes","usb_gadget_write_pipelined","phone_keepawake_ms","phone_tcp_quickack","latency_stats","stats_interval","legacy","logfile"];
+let cfg={},schema={},sections=[];
+const $=id=>document.getElementById(id);
+function esc(s){return String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]))}
+async function j(u,o){const r=await fetch(u,o);if(!r.ok)throw new Error(r.status+" "+await r.text());return r.headers.get("content-type")?.includes("json")?r.json():r.text()}
+function say(t,c){$("msg").className=c||"muted";$("msg").textContent=t}
+async function act(u,q){if(!confirm(q))return;try{say(await j(u,{method:"POST"}),"ok")}catch(e){say(e,"err")}}
+function input(k){const s=schema[k]||{typ:"string"},v=cfg[k];
+ if(s.typ==="boolean")return `<input type="checkbox" ${v?"checked":""} onchange="save('${k}',this.checked)">`;
+ if(s.values&&s.values.length)return `<select onchange="save('${k}',this.value)">${s.values.map(o=>`<option ${String(v)===o?"selected":""}>${esc(o)}</option>`).join("")}</select>`;
+ const t=s.typ==="integer"?"number":"text",pw=k.includes("passphrase")||k.includes("password")||k.includes("token");
+ return `<input type="${pw?"password":t}" value="${esc(v??"")}" onchange="save('${k}',this.value)">`}
+function row(k){const s=schema[k];return `<tr><td>${esc(k)}</td><td>${input(k)}<div class="muted">${esc((s&&s.description)||"").slice(0,300)}</div></td></tr>`}
+async function save(k,v){const s=schema[k]||{};let val=v;
+ if(s.typ==="integer"){val=parseInt(v,10);if(isNaN(val)){say(k+": keine Zahl","err");return}}
+ try{const r=await j("/config-entry",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({key:k,value:val})});
+  cfg[k]=val;say(k+" gespeichert"+(r&&r.message?": "+r.message:""),"ok")}catch(e){say(k+": "+e,"err")}}
+function renderMain(){$("main").innerHTML=MAIN.filter(k=>k in cfg).map(row).join("")}
+function renderAll(){const f=$("filter").value.toLowerCase();
+ $("all").innerHTML=sections.map(sec=>{const ks=Object.keys(sec.values).filter(k=>k in cfg&&(!f||k.includes(f)||(sec.values[k].description||"").toLowerCase().includes(f)));
+  return ks.length?`<h2>${esc(sec.title)}</h2><table>${ks.map(row).join("")}</table>`:""}).join("")}
+function flat(o,p,out){for(const[k,v]of Object.entries(o||{})){if(v&&typeof v==="object"&&!Array.isArray(v))flat(v,p+k+".",out);else out.push([p+k,Array.isArray(v)?v.join(", "):v])}return out}
+async function loadSys(){try{const s=await j("/sysinfo");$("sys").innerHTML=flat(s,"",[]).map(([k,v])=>`<tr><td>${esc(k)}</td><td>${esc(v)}</td></tr>`).join("")}catch(e){$("sys").innerHTML=`<tr><td colspan=2 class="err">${esc(e)}</td></tr>`}
+ try{$("lat").textContent=JSON.stringify(await j("/latency-stats"),null,1)}catch(e){$("lat").textContent=String(e)}}
+async function load(){
+ try{const v=await j("/version");$("ver").textContent=`aa-proxy-rs ${v.version} · Image ${v.image||"?"} · ${v.model||v.board||""}`}catch(e){$("ver").textContent=String(e)}
+ try{[cfg,{titles:sections}]=await Promise.all([j("/config"),j("/config-data")]);schema={};for(const s of sections)Object.assign(schema,s.values);renderMain();renderAll()}catch(e){say("Konfig: "+e,"err")}
+ loadSys();setInterval(loadSys,5000)}
+load();
+</script>
+</body>
+</html>
