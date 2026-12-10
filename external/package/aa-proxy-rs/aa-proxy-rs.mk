@@ -1,4 +1,5 @@
 # Pinned to the upstream commit 0001-plain_link-*.patch is made against
+# CI-Inkrement-Test (nur Kommentar, wird nicht gemergt)
 # (plain_link: clear text control channel side channel in passthrough,
 # MIB2 app <-> radio link without MITM). Move both together; the patch is
 # meant as an upstream contribution and goes away once it is merged.
