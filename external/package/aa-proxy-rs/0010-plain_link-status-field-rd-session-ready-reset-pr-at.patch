@@ -1,0 +1,74 @@
+From c808eebb3918635c706df1e88478eaa145ef953c Mon Sep 17 00:00:00 2001
+From: SaulGoodman1337 <4953452+SaulGoodman1337@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 08:15:37 +0000
+Subject: [PATCH] plain_link: status field rd (session ready), reset pr at
+ session end
+
+---
+ src/plain_link.rs | 15 ++++++++++-----
+ 1 file changed, 10 insertions(+), 5 deletions(-)
+
+diff --git a/src/plain_link.rs b/src/plain_link.rs
+index 1c8f4d3..d1c74ea 100644
+--- a/src/plain_link.rs
++++ b/src/plain_link.rs
+@@ -235,6 +235,7 @@ impl PlainLink {
+         s.session = false;
+         s.ready = false;
+         s.ch0_open = false;
++        s.plain_ack = false;
+         s.rx_frag = None;
+     }
+ 
+@@ -358,7 +359,7 @@ impl PlainLink {
+             _ => 0,
+         };
+         format!(
+-            "{head} aa={live} q={} rx={} tx={} old={} md={} hu={} bq={} btx={} ob={} brx={} blost={} pl=1 pr={} ss={}",
++            "{head} aa={live} q={} rx={} tx={} old={} md={} hu={} bq={} btx={} ob={} brx={} blost={} pl=1 pr={} ss={} rd={}",
+             s.queue.len(),
+             s.rx,
+             s.tx,
+@@ -371,7 +372,8 @@ impl PlainLink {
+             s.brx,
+             s.blost,
+             s.plain_ack as u8,
+-            s.sessions
++            s.sessions,
++            (s.session && s.ready) as u8
+         )
+     }
+ 
+@@ -559,7 +561,8 @@ mod tests {
+         assert!(l.take_injections().is_empty());
+         // HU answers the hello in clear text: consumed, not forwarded, not in the outbox
+         assert!(l.on_hu_frame(&reply(0, 0, 0, b"RC59-AA7D")));
+-        assert!(l.ws_request("?").contains(" pr=1 "));
++        let st = l.ws_request("?");
++        assert!(st.contains(" pr=1 ") && st.ends_with(" rd=1"), "{st}");
+         assert!(l.ws_request("get").starts_with("r 0 more=0"));
+         let f = l.take_injections();
+         assert_eq!(f.len(), 1);
+@@ -649,7 +652,9 @@ mod tests {
+         l.take_injections();
+         l.on_hu_frame(&reply(0, 0, 0, b"x"));
+         l.session_end();
+-        assert!(l.ws_request("?").starts_with("ok aa=0"));
++        let st = l.ws_request("?");
++        assert!(st.starts_with("ok aa=0"));
++        assert!(st.contains(" pr=0 ") && st.ends_with(" rd=0"), "{st}");
+         l.ws_request("b:AQAB");
+         assert!(l.take_injections().is_empty(), "nothing without a session");
+         l.session_start();
+@@ -667,7 +672,7 @@ mod tests {
+         let s = l.ws_request("?");
+         for f in [
+             "aa=", "q=", "rx=", "tx=", "old=", "md=", "hu=", "bq=", "btx=", "ob=", "brx=",
+-            "blost=", "pl=1", "pr=",
++            "blost=", "pl=1", "pr=", "ss=", "rd=",
+         ] {
+             assert!(s.contains(&format!(" {f}")), "{f} missing in {s}");
+         }
+-- 
+2.43.0
+
