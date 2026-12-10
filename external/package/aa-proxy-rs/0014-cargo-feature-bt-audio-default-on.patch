@@ -1,0 +1,239 @@
+From ac4f6a8e2059f242f3945678d4e956e25fb90c22 Mon Sep 17 00:00:00 2001
+From: SaulGoodman1337 <4953452+SaulGoodman1337@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 10:00:21 +0000
+Subject: [PATCH] cargo feature bt-audio (default on)
+
+Bluetooth SCO call audio (bt_sco, bt_sco_echo, bt_sco_media_bridge) and
+the hands-free guard (hfp_guard) were always compiled in, although they
+only run with bt_sco / bt_hfp_guard enabled.
+
+New cargo feature bt-audio, in "default". Without it the four modules are
+replaced by stand-ins from src/stub/: bt_sco::spawn() fails with
+"not built in" (main.rs logs it), the media bridge never claims a
+channel and the guard reports itself disabled, so a passthrough build
+behaves exactly like one with bt_sco = false and bt_hfp_guard = false.
+
+Tested: cargo check without features, with bt-audio alone and with the
+default set; cargo test --lib --no-default-features: 47 passed (the SCO
+unit tests live in the real modules and run in the default build).
+---
+ Cargo.toml                      |  7 +++--
+ README.md                       |  1 +
+ src/lib.rs                      | 16 +++++++++++
+ src/stub/bt_sco.rs              | 31 ++++++++++++++++++++
+ src/stub/bt_sco_echo.rs         | 11 +++++++
+ src/stub/bt_sco_media_bridge.rs | 51 +++++++++++++++++++++++++++++++++
+ src/stub/hfp_guard.rs           | 14 +++++++++
+ 7 files changed, 129 insertions(+), 2 deletions(-)
+ create mode 100644 src/stub/bt_sco.rs
+ create mode 100644 src/stub/bt_sco_echo.rs
+ create mode 100644 src/stub/bt_sco_media_bridge.rs
+ create mode 100644 src/stub/hfp_guard.rs
+
+diff --git a/Cargo.toml b/Cargo.toml
+index 526418a..b552523 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -12,8 +12,8 @@ repository = 'https://github.com/manio/aa-proxy-rs'
+ default-run = "aa-proxy-rs"
+ 
+ [features]
+-default = ["wasm-scripting", "io-uring", "openssl-backend", "media", "overlay", "companion-bt", "web-ui"]
+-# The following four are on by default, so a plain `cargo build` keeps every function.
++default = ["wasm-scripting", "io-uring", "openssl-backend", "media", "overlay", "companion-bt", "web-ui", "bt-audio"]
++# The following five are on by default, so a plain `cargo build` keeps every function.
+ # Builds that run aa-proxy-rs as a pure passthrough proxy (no MITM video work) can leave
+ # them out to save binary size and RAM; the disabled modules are replaced by no-op stubs
+ # from src/stub/, so the rest of the code needs no cfg gates.
+@@ -26,6 +26,9 @@ companion-bt = []
+ # Built-in web UI (static/ pages and assets embedded in the binary). Without it the HTTP
+ # API stays complete; "/" then serves /usr/share/aa-proxy-rs/www/index.html if present.
+ web-ui = []
++# Call audio over Bluetooth SCO (bt_sco, media/mic bridge, echo control) and the
++# hands-free guard (bt_hfp_guard).
++bt-audio = []
+ # Legacy openssl TLS backend (src/ssl_openssl.rs), for head units that only
+ # offer suites rustls cannot negotiate (e.g. TLS_RSA_WITH_AES_128_CBC_SHA).
+ # On by default. Build without it to drop the openssl dependency (rustls only).
+diff --git a/README.md b/README.md
+index c96f84a..d688981 100644
+--- a/README.md
++++ b/README.md
+@@ -596,6 +596,7 @@ Everything is built by default. Passthrough-only builds can drop parts they do n
+ | `media` | media taps, map/album art injection, display injection, SDR UI preview (`rust_h264`, `png`) |
+ | `overlay` | video overlay engine, `/ws/overlay`, V4L2/CVI codecs (`rusty_h264`, `rust_h264`, `fontdue`) |
+ | `companion-bt` | companion app channel over Bluetooth RFCOMM |
++| `bt-audio` | call audio over Bluetooth SCO (media/mic bridge, echo control) and the hands-free guard |
+ | `web-ui` | built-in web pages; without it `/` serves `/usr/share/aa-proxy-rs/www/index.html` if present, the HTTP API stays complete |
+ | `wasm-scripting`, `io-uring`, `openssl-backend` | see above |
+ 
+diff --git a/src/lib.rs b/src/lib.rs
+index 404f370..ba72204 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -7,8 +7,20 @@ pub mod aoa;
+ pub mod bluetooth;
+ pub mod bt_helper;
+ pub mod bt_real_hu_passthrough;
++#[cfg(feature = "bt-audio")]
+ pub mod bt_sco;
++#[cfg(not(feature = "bt-audio"))]
++#[path = "stub/bt_sco.rs"]
++pub mod bt_sco;
++#[cfg(feature = "bt-audio")]
++pub mod bt_sco_echo;
++#[cfg(not(feature = "bt-audio"))]
++#[path = "stub/bt_sco_echo.rs"]
+ pub mod bt_sco_echo;
++#[cfg(feature = "bt-audio")]
++pub mod bt_sco_media_bridge;
++#[cfg(not(feature = "bt-audio"))]
++#[path = "stub/bt_sco_media_bridge.rs"]
+ pub mod bt_sco_media_bridge;
+ pub mod button;
+ #[cfg(feature = "companion-bt")]
+@@ -38,6 +50,10 @@ pub mod display;
+ pub mod display;
+ pub mod ev;
+ pub mod ffs_io;
++#[cfg(feature = "bt-audio")]
++pub mod hfp_guard;
++#[cfg(not(feature = "bt-audio"))]
++#[path = "stub/hfp_guard.rs"]
+ pub mod hfp_guard;
+ pub mod hostapd_width;
+ pub mod hu_input;
+diff --git a/src/stub/bt_sco.rs b/src/stub/bt_sco.rs
+new file mode 100644
+index 0000000..876db08
+--- /dev/null
++++ b/src/stub/bt_sco.rs
+@@ -0,0 +1,31 @@
++//! No-op stand-in for `bt_sco` when the `bt-audio` cargo feature is off.
++//! `spawn` fails, so main.rs logs that the SCO listener is not available.
++use crate::bt_sco_echo::BtScoEchoSettings;
++use crate::config::BtScoMediaBridgeResampler;
++use std::io;
++use std::thread;
++
++pub struct BtScoOptions {
++    pub bridge_aa_media_pcm: bool,
++    pub bridge_ring_capacity: usize,
++    pub media_resampler: BtScoMediaBridgeResampler,
++    pub bridge_sco_uplink_pcm: bool,
++    pub sco_uplink_ring_capacity: usize,
++    pub echo_settings: BtScoEchoSettings,
++}
++
++pub fn spawn(_options: BtScoOptions) -> io::Result<thread::JoinHandle<()>> {
++    Err(io::Error::new(
++        io::ErrorKind::Unsupported,
++        "bt-audio feature not built in",
++    ))
++}
++
++pub fn push_sco_uplink_pcm_from_aa_mic(
++    _input: &[u8],
++    _sample_rate: u32,
++    _channels: u32,
++    _bits: u32,
++    _capacity: usize,
++) {
++}
+diff --git a/src/stub/bt_sco_echo.rs b/src/stub/bt_sco_echo.rs
+new file mode 100644
+index 0000000..03a7b86
+--- /dev/null
++++ b/src/stub/bt_sco_echo.rs
+@@ -0,0 +1,11 @@
++//! No-op stand-in for `bt_sco_echo` when the `bt-audio` cargo feature is off.
++use crate::config::BtScoMicEchoControl;
++
++#[derive(Debug, Clone)]
++pub struct BtScoEchoSettings {
++    pub control: BtScoMicEchoControl,
++    pub mic_gain_percent: u32,
++    pub duck_threshold: i16,
++    pub duck_percent: u32,
++    pub duck_hold_ms: u32,
++}
+diff --git a/src/stub/bt_sco_media_bridge.rs b/src/stub/bt_sco_media_bridge.rs
+new file mode 100644
+index 0000000..f817d46
+--- /dev/null
++++ b/src/stub/bt_sco_media_bridge.rs
+@@ -0,0 +1,51 @@
++//! No-op stand-in for `bt_sco_media_bridge` when the `bt-audio` cargo feature is off.
++//! Never claims a channel, so every media packet takes the normal path.
++use crate::config::BtScoMediaBridgeLimiter;
++use crate::mitm::protos::Config as AudioConfig;
++use crate::mitm::Packet;
++use tokio::sync::mpsc::Sender;
++
++pub static START_ON_TIMEOUT: std::sync::atomic::AtomicBool =
++    std::sync::atomic::AtomicBool::new(true);
++
++pub fn init_or_update(_tx: Sender<Packet>) {}
++
++#[allow(clippy::too_many_arguments)]
++pub fn set_target_channel(
++    _channel: u8,
++    _sample_rate: u32,
++    _channels: u32,
++    _bits: u32,
++    _gain_percent: u32,
++    _limiter: BtScoMediaBridgeLimiter,
++    _start_existing: bool,
++    _start_on_first_audio: bool,
++    _audio_peak_threshold: u32,
++    _start_timeout_ms: u32,
++    _stop_existing_on_disconnect: bool,
++    _fixed_cadence: bool,
++    _cadence_ms: u32,
++    _jitter_buffer_ms: u32,
++) {
++}
++
++pub fn set_microphone_source(
++    _channel: u8,
++    _sample_rate: u32,
++    _channels: u32,
++    _bits: u32,
++    _request_enabled: bool,
++) {
++}
++
++pub fn microphone_source_config(_channel: u8) -> Option<(u32, u32, u32)> {
++    None
++}
++
++pub fn notify_media_config(_channel: u8, _cfg: &AudioConfig) {}
++
++pub fn consume_bridge_ack(_channel: u8, _payload: &[u8]) -> bool {
++    false
++}
++
++pub fn notify_microphone_response(_channel: u8, _payload: &[u8]) {}
+diff --git a/src/stub/hfp_guard.rs b/src/stub/hfp_guard.rs
+new file mode 100644
+index 0000000..2bbd4e5
+--- /dev/null
++++ b/src/stub/hfp_guard.rs
+@@ -0,0 +1,14 @@
++//! No-op stand-in for `hfp_guard` when the `bt-audio` cargo feature is off.
++use crate::config::Action;
++use bluer::{Adapter, Address};
++use std::sync::atomic::AtomicBool;
++use tokio::sync::broadcast::Receiver as BroadcastReceiver;
++
++/// Kept so main.rs can store the config value; nothing reads it.
++pub static ENABLED: AtomicBool = AtomicBool::new(false);
++
++pub fn enabled(_bt_poweroff: bool) -> bool {
++    false
++}
++
++pub fn spawn(_adapter: Adapter, _addr: Address, _restart: BroadcastReceiver<Option<Action>>) {}
+-- 
+2.43.0
+

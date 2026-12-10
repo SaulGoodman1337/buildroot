@@ -1,0 +1,476 @@
+From 36a0b18b71f0af4b168d879cf83d959a5f4f5136 Mon Sep 17 00:00:00 2001
+From: SaulGoodman1337 <4953452+SaulGoodman1337@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 10:05:58 +0000
+Subject: [PATCH] bluetooth: dongle_mode works with ordinary phones, BLE
+ advert, retry, HSP fallback
+
+dongle_mode never connected to a normal phone: commit ce57609 wanted to
+check our own adapter alias for the "AndroidAuto-" prefix, but checks the
+remote device's name, so a phone named e.g. "Pixel 8 Pro" was skipped
+and the dongle sent no connect at all. It also tried only once, while
+aawgd (where the mode comes from) keeps nudging and advertises the AA
+Wireless service over BLE.
+
+- check our own alias (as ce57609 intended); with btalias empty the
+  default alias in dongle_mode is "AndroidAuto-Dongle-<serial>" (aawgd's
+  name) instead of "aa-proxy-<serial>"; a configured alias without the
+  prefix is logged as a warning
+- advertise the AA Wireless UUID over BLE (local name = alias) while
+  dongle_mode is on
+- keep nudging the known phone(s) with plain connect() until the phone
+  opens the AA Wireless RFCOMM; a nudge is one page that ends by itself,
+  dongle_mode_retry_ms (default 100) is the gap between pages, during
+  which the controller can page-scan for the phone's own attempt;
+  already connected phones are not paged again
+- dongle_mode_fallback_secs (default 10, 0 = never): without the phone's
+  RFCOMM by then, register the HSP stub and use the normal connect path
+  for this session; the stub is unregistered at wrap-up as usual
+- dongle_mode stays off by default
+
+Tested: cargo check (default and --no-default-features), unit test for
+the alias check. Not yet tested on a device.
+---
+ src/bluetooth.rs   | 255 +++++++++++++++++++++++++++++++--------------
+ src/config.rs      |  13 +++
+ src/main.rs        |   8 ++
+ static/config.json |  12 ++-
+ 4 files changed, 206 insertions(+), 82 deletions(-)
+
+diff --git a/src/bluetooth.rs b/src/bluetooth.rs
+index f1218c1..c63f74b 100644
+--- a/src/bluetooth.rs
++++ b/src/bluetooth.rs
+@@ -423,6 +423,15 @@ pub const KNOWN_DEVICES_FILE: &str = concat!(crate::base_config_dir!(), "/known_
+ pub static BT_CONNECT_MAX_DELAY_SECS: std::sync::atomic::AtomicU64 =
+     std::sync::atomic::AtomicU64::new(15);
+ 
++/// dongle_mode_retry_ms: gap between dongle_mode connect nudges. Set once at startup.
++pub static DONGLE_MODE_RETRY_MS: std::sync::atomic::AtomicU64 =
++    std::sync::atomic::AtomicU64::new(100);
++
++/// dongle_mode_fallback_secs: wait for the phone's AA RFCOMM before the HSP fallback
++/// (0 = never). Set once at startup.
++pub static DONGLE_MODE_FALLBACK_SECS: std::sync::atomic::AtomicU64 =
++    std::sync::atomic::AtomicU64::new(10);
++
+ /// bt_connect_attempt_timeout_secs: per-attempt limit (0 = off) for "connect to the known phone".
+ /// Without it an attempt to an absent phone can take up to CONNECT_PROFILE_TIMEOUT (20 s), so a
+ /// phone that comes into range mid-attempt is only noticed on the next round. With a shorter limit
+@@ -4559,6 +4568,10 @@ pub struct Bluetooth {
+     companion_pairing_agent: Option<AgentHandle>,
+     current_index: usize,
+     dongle_mode: bool,
++    /// BLE advertisement of the AA Wireless service in dongle_mode, held only for its Drop
++    /// (dropping the handle stops the advertisement).
++    #[allow(dead_code)]
++    dongle_mode_adv: Option<bluer::adv::AdvertisementHandle>,
+     adapter_alias: String,
+     hu_pairing_original_alias: Option<String>,
+     hu_pairing_original_class: Option<String>,
+@@ -4577,13 +4590,27 @@ pub async fn init(
+     let adapter = session.default_adapter().await?;
+ 
+     // setting BT alias for further use
+-    let alias = match btalias {
++    // In dongle_mode the phone has to recognise us as a wireless Android Auto dongle, which
++    // needs the "AndroidAuto-" name prefix (aawgd uses "AndroidAuto-Dongle-<suffix>"), so that
++    // is the default there instead of IDENTITY_NAME.
++    let default_prefix = if dongle_mode {
++        DONGLE_MODE_DEFAULT_ALIAS_PREFIX
++    } else {
++        IDENTITY_NAME
++    };
++    let alias = match btalias.filter(|a| !a.trim().is_empty()) {
+         None => match get_cpu_serial_number_suffix().await {
+-            Ok(suffix) => format!("{}-{}", IDENTITY_NAME, suffix),
+-            Err(_) => String::from(IDENTITY_NAME),
++            Ok(suffix) => format!("{}-{}", default_prefix, suffix),
++            Err(_) => String::from(default_prefix),
+         },
+         Some(btalias) => btalias,
+     };
++    if dongle_mode && !dongle_mode_alias_ok(&alias) {
++        warn!(
++            "{} 🥏 dongle_mode: Bluetooth alias <b>{}</> does not start with {}; phones will not treat this device as an Android Auto dongle (leave btalias empty for the default)",
++            NAME, alias, DONGLE_MODE_ALIAS_PREFIX
++        );
++    }
+     info!("{} 🥏 Bluetooth alias: <bold><green>{}</>", NAME, alias);
+ 
+     info!(
+@@ -4601,6 +4628,30 @@ pub async fn init(
+         adapter.set_discoverable_timeout(0).await?;
+     }
+ 
++    // dongle_mode: advertise the AA Wireless service over BLE as well (like aawgd), so the
++    // phone can find the dongle without a classic inquiry.
++    let dongle_mode_adv = if dongle_mode {
++        let adv = bluer::adv::Advertisement {
++            advertisement_type: bluer::adv::Type::Peripheral,
++            service_uuids: [AAWG_PROFILE_UUID].into_iter().collect(),
++            local_name: Some(alias.clone()),
++            discoverable: Some(true),
++            ..Default::default()
++        };
++        match adapter.advertise(adv).await {
++            Ok(handle) => {
++                info!("{} 🥏 dongle_mode: BLE advertisement of the AA Wireless service started", NAME);
++                Some(handle)
++            }
++            Err(e) => {
++                warn!("{} 🥏 dongle_mode: BLE advertisement failed: {} (continuing without)", NAME, e);
++                None
++            }
++        }
++    } else {
++        None
++    };
++
+     // AA Wireless profile. Probe-only Proxy acts as a Bluetooth client toward an HU/fake-HU,
+     // so it must not also register the same UUID as a local server profile; BlueZ allows only
+     // one local registration for a UUID and would otherwise fail later with "UUID already registered".
+@@ -4625,6 +4676,7 @@ pub async fn init(
+         companion_pairing_agent: None,
+         current_index: 0,
+         dongle_mode,
++        dongle_mode_adv,
+         adapter_alias: alias,
+         hu_pairing_original_alias: None,
+         hu_pairing_original_class: None,
+@@ -4633,6 +4685,48 @@ pub async fn init(
+     })
+ }
+ 
++/// Name prefix phones use to recognise a wireless Android Auto dongle (dongle_mode).
++const DONGLE_MODE_ALIAS_PREFIX: &str = "AndroidAuto-";
++/// Default dongle_mode alias prefix, the same as aawgd's ("AndroidAuto-Dongle-<suffix>").
++const DONGLE_MODE_DEFAULT_ALIAS_PREFIX: &str = "AndroidAuto-Dongle";
++
++fn dongle_mode_alias_ok(alias: &str) -> bool {
++    alias.starts_with(DONGLE_MODE_ALIAS_PREFIX)
++}
++
++/// One dongle_mode nudge round: a plain BR/EDR connect() to every known phone that is not
++/// connected yet. In dongle_mode there is no HSP stub, so the phone decides itself to open
++/// the AA Wireless RFCOMM once the link is up; errors are expected and ignored.
++async fn dongle_mode_nudge(adapter: &Adapter, addresses: &[Address]) {
++    let attempt_timeout =
++        connect_attempt_timeout(BT_CONNECT_ATTEMPT_TIMEOUT_SECS.load(std::sync::atomic::Ordering::Relaxed));
++    for addr in addresses {
++        let Ok(device) = adapter.device(*addr) else {
++            continue;
++        };
++        if device.is_connected().await.unwrap_or(false) {
++            debug!("{} 🧲 (dongle_mode) {} already connected, waiting for its AA RFCOMM", NAME, addr);
++            continue;
++        }
++        let dev_name = match device.name().await {
++            Ok(Some(name)) => format!(" (<b><blue>{}</>)", name),
++            _ => String::new(),
++        };
++        info!(
++            "{} 🧲 (dongle_mode) BR/EDR device.connect() to {}{}",
++            NAME, addr, dev_name
++        );
++        match timeout(attempt_timeout, device.connect()).await {
++            Ok(Ok(())) => {}
++            Ok(Err(e)) => debug!("{} (dongle_mode) connect() to {} returned {:?} (ignored)", NAME, addr, e),
++            Err(_) => {
++                debug!("{} (dongle_mode) connect() to {} timed out (ignored)", NAME, addr);
++                let _ = device.disconnect().await;
++            }
++        }
++    }
++}
++
+ fn aa_wireless_profile() -> Profile {
+     Profile {
+         uuid: AAWG_PROFILE_UUID,
+@@ -5914,41 +6008,13 @@ impl Bluetooth {
+                                 },
+                             )
+                             .await?;
++                    } else if !dongle_mode_alias_ok(&self.adapter_alias) {
++                        warn!(
++                            "{} 🧲 (dongle_mode) not nudging: alias {} lacks the {} prefix",
++                            NAME, self.adapter_alias, DONGLE_MODE_ALIAS_PREFIX
++                        );
+                     } else {
+-                        for addr in addresses {
+-                            if let Ok(device) = adapter_cloned.device(addr) {
+-                                match device.name().await {
+-                                    Ok(Some(name)) => {
+-                                        if name.starts_with("AndroidAuto-") {
+-                                            let dev_name = format!(" (<b><blue>{}</>)", name);
+-                                            info!(
+-                                                "{} 🧲 (dongle_mode) Forcing BR/EDR device.connect() to {} {}",
+-                                                NAME, addr, dev_name
+-                                            );
+-                                            if let Err(e) = device.connect().await {
+-                                                debug!(
+-                                                    "{} (dongle_mode) connect() returned {:?} (ignored)",
+-                                                    NAME, e
+-                                                );
+-                                            }
+-                                        } else {
+-                                            debug!(
+-                                                "{} 🧲 (dongle_mode) skipping {} - name doesn't start with AndroidAuto-",
+-                                                NAME,
+-                                                addr
+-                                            );
+-                                        }
+-                                    }
+-                                    _ => {
+-                                        debug!(
+-                                            "{} 🧲 (dongle_mode) skipping {} - no device name available",
+-                                            NAME,
+-                                            addr
+-                                        );
+-                                    }
+-                                }
+-                            }
+-                        }
++                        dongle_mode_nudge(&adapter_cloned, &addresses).await;
+                     }
+                 }
+             }
+@@ -6040,6 +6106,7 @@ impl Bluetooth {
+         stopped: bool,
+     ) -> Result<(Address, Stream)> {
+         info!("{} ⏳ Waiting for phone to connect via bluetooth...", NAME);
++        let mut dongle_nudger = TaskAbortGuard::none("dongle_mode connect nudger");
+ 
+         // try to connect to saved devices or provided one via command line
+         if let Some(addresses_to_connect) = connect.0 {
+@@ -6101,48 +6168,41 @@ impl Bluetooth {
+                                 },
+                             )
+                             .await?;
++                    } else if !dongle_mode_alias_ok(&self.adapter_alias) {
++                        warn!(
++                            "{} 🧲 (dongle_mode) not nudging: alias {} lacks the {} prefix",
++                            NAME, self.adapter_alias, DONGLE_MODE_ALIAS_PREFIX
++                        );
+                     } else {
+-                        for addr in addresses {
+-                            if let Ok(device) = adapter_cloned.device(addr) {
+-                                match device.name().await {
+-                                    Ok(Some(name)) => {
+-                                        if name.starts_with("AndroidAuto-") {
+-                                            let dev_name = format!(" (<b><blue>{}</>)", name);
+-                                            info!(
+-                                                "{} 🧲 (dongle_mode) Forcing BR/EDR device.connect() to {} {}",
+-                                                NAME, addr, dev_name
+-                                            );
+-                                            if let Err(e) = device.connect().await {
+-                                                debug!(
+-                                                    "{} (dongle_mode) connect() returned {:?} (ignored)",
+-                                                    NAME, e
+-                                                );
+-                                            }
+-                                        } else {
+-                                            debug!(
+-                                                "{} 🧲 (dongle_mode) skipping {} - name doesn't start with AndroidAuto-",
+-                                                NAME,
+-                                                addr
+-                                            );
+-                                        }
+-                                    }
+-                                    _ => {
+-                                        debug!(
+-                                            "{} 🧲 (dongle_mode) skipping {} - no device name available",
+-                                            NAME,
+-                                            addr
+-                                        );
+-                                    }
++                        // Keep nudging (aawgd does it every 20 s) until the phone opens the AA
++                        // Wireless RFCOMM; the guard stops the task when this function returns.
++                        // A nudge is one page that ends by itself, so the pause is the gap
++                        // between pages (dongle_mode_retry_ms); during a page the controller
++                        // cannot page-scan, so the gap also lets the phone connect to us.
++                        let adapter = adapter_cloned.clone();
++                        let addresses = addresses.clone();
++                        dongle_nudger = TaskAbortGuard::new(
++                            "dongle_mode connect nudger",
++                            tokio::spawn(async move {
++                                loop {
++                                    dongle_mode_nudge(&adapter, &addresses).await;
++                                    let pause = DONGLE_MODE_RETRY_MS
++                                        .load(std::sync::atomic::Ordering::Relaxed)
++                                        .clamp(20, 60_000);
++                                    tokio::time::sleep(Duration::from_millis(pause)).await;
+                                 }
+-                            }
+-                        }
++                            }),
++                        );
+                     }
+                 }
+             }
+         }
+ 
+-        self.wait_for_phone_aa_profile_request(bt_timeout, "after phone BT trigger", None)
+-            .await
++        let result = self
++            .wait_for_phone_aa_profile_request(bt_timeout, "after phone BT trigger", None)
++            .await;
++        dongle_nudger.abort_now();
++        result
+     }
+ 
+     async fn wait_for_phone_aa_profile_while_buffering_hu(
+@@ -7985,10 +8045,37 @@ impl Bluetooth {
+         // Check if we're using wildcard connect before moving ownership
+         let is_wildcard_connect = connect.is_wildcard();
+ 
+-        // Use the provided session and adapter instead of creating new ones
+-        let (address, mut stream) = self
+-            .get_aa_profile_connection(connect, bt_timeout, stopped)
+-            .await?;
++        // Use the provided session and adapter instead of creating new ones.
++        // dongle_mode: wait dongle_mode_fallback_secs for the phone to open the AA RFCOMM by
++        // itself, then register the HSP stub and use the normal connect path for this session.
++        let fallback_secs =
++            DONGLE_MODE_FALLBACK_SECS.load(std::sync::atomic::Ordering::Relaxed);
++        let fallback = Duration::from_secs(fallback_secs);
++        let (address, mut stream) = if self.dongle_mode && fallback_secs > 0 && fallback < bt_timeout
++        {
++            match self
++                .get_aa_profile_connection(connect.clone(), fallback, stopped)
++                .await
++            {
++                Ok(result) => result,
++                Err(e) => {
++                    warn!(
++                        "{} 🧲 (dongle_mode) no AA RFCOMM from the phone after {:?} ({}); falling back to the HSP connect for this session",
++                        NAME, fallback, e
++                    );
++                    self.dongle_mode = false;
++                    hsp_handle = self.register_hsp_trigger_profile(bt_sco).await;
++                    let result = self
++                        .get_aa_profile_connection(connect, bt_timeout - fallback, stopped)
++                        .await;
++                    self.dongle_mode = true;
++                    result?
++                }
++            }
++        } else {
++            self.get_aa_profile_connection(connect, bt_timeout, stopped)
++                .await?
++        };
+ 
+         let phone_name = match self.adapter.device(address) {
+             Ok(device) => device.name().await.ok().flatten(),
+@@ -8185,11 +8272,8 @@ impl Bluetooth {
+             // power-off.
+             let adapter = self.adapter.clone();
+             let addr = bluer::Address(*address);
+-            let hsp = if !self.dongle_mode {
+-                hsp_handle.take()
+-            } else {
+-                None
+-            };
++            // None in dongle_mode, unless the HSP fallback registered it for this session.
++            let hsp = hsp_handle.take();
+             tokio::spawn(async move {
+                 // attempt graceful shutdown of the RFCOMM stream before disconnect
+                 let _ = stream.shutdown().await;
+@@ -8227,6 +8311,15 @@ impl Bluetooth {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn dongle_mode_alias_needs_androidauto_prefix() {
++        assert!(dongle_mode_alias_ok("AndroidAuto-Dongle-a1b2c3"));
++        assert!(dongle_mode_alias_ok("AndroidAuto-1234"));
++        assert!(!dongle_mode_alias_ok("aa-proxy-a1b2c3"));
++        assert!(!dongle_mode_alias_ok("androidauto-1234"));
++        assert!(!dongle_mode_alias_ok("Pixel 8 Pro"));
++    }
++
+     #[test]
+     fn connect_attempt_timeout_defaults_to_connect_profile_timeout() {
+         assert_eq!(connect_attempt_timeout(0), Duration::from_secs(20));
+diff --git a/src/config.rs b/src/config.rs
+index b0364d5..212cbba 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -465,6 +465,15 @@ pub struct AppConfig {
+     /// AUTH_STATUS/AUTH_SET_TOKEN are accepted until the companion app provisions a token.
+     pub companion_bt_auth_token: String,
+     pub dongle_mode: bool,
++    /// dongle_mode: pause (ms) after each connect nudge to the known phone before the next one,
++    /// until the phone opens the AA Wireless RFCOMM. One nudge is a page that ends by itself
++    /// (connected, refused or the controller's page timeout, ~5 s), so this is the gap between
++    /// pages, not a rate. Default: 100.
++    pub dongle_mode_retry_ms: u32,
++    /// dongle_mode: if the phone has not opened the AA Wireless RFCOMM after this many seconds,
++    /// register the HSP stub and use the normal connect path for this session (0 = never).
++    /// Default: 10.
++    pub dongle_mode_fallback_secs: u16,
+     /// Comma-separated kernel modules to modprobe during startup.
+     /// No driver is added automatically; list any USB Wi-Fi driver explicitly, e.g. rt2800usb.
+     pub preload_kernel_modules: String,
+@@ -1150,6 +1159,8 @@ impl Default for AppConfig {
+             companion_bt_auth_required: true,
+             companion_bt_auth_token: String::new(),
+             dongle_mode: false,
++            dongle_mode_retry_ms: 100,
++            dongle_mode_fallback_secs: 10,
+             preload_kernel_modules: String::new(),
+             kernel_module_path: "/data/aa-proxy-rs/firmware".to_string(),
+             bt_wireless_proxy: false,
+@@ -1493,6 +1504,8 @@ impl AppConfig {
+         doc["companion_bt_auth_required"] = value(self.companion_bt_auth_required);
+         doc["companion_bt_auth_token"] = value(self.companion_bt_auth_token.clone());
+         doc["dongle_mode"] = value(self.dongle_mode);
++        doc["dongle_mode_retry_ms"] = value(self.dongle_mode_retry_ms as i64);
++        doc["dongle_mode_fallback_secs"] = value(self.dongle_mode_fallback_secs as i64);
+         doc["preload_kernel_modules"] = value(self.preload_kernel_modules.clone());
+         doc["kernel_module_path"] = value(self.kernel_module_path.clone());
+         doc["bt_wireless_proxy"] = value(self.bt_wireless_proxy);
+diff --git a/src/main.rs b/src/main.rs
+index 0b0a48c..dcd621d 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -836,6 +836,14 @@ async fn tokio_main(
+         cfg.bt_connect_attempt_timeout_secs as u64,
+         std::sync::atomic::Ordering::Relaxed,
+     );
++    aa_proxy_rs::bluetooth::DONGLE_MODE_RETRY_MS.store(
++        cfg.dongle_mode_retry_ms as u64,
++        std::sync::atomic::Ordering::Relaxed,
++    );
++    aa_proxy_rs::bluetooth::DONGLE_MODE_FALLBACK_SECS.store(
++        cfg.dongle_mode_fallback_secs as u64,
++        std::sync::atomic::Ordering::Relaxed,
++    );
+     aa_proxy_rs::bluetooth::BT_CONNECT_MAX_DELAY_SECS.store(
+         cfg.bt_connect_max_delay_secs as u64,
+         std::sync::atomic::Ordering::Relaxed,
+diff --git a/static/config.json b/static/config.json
+index bf62d78..d991fbc 100644
+--- a/static/config.json
++++ b/static/config.json
+@@ -117,7 +117,17 @@
+         },
+         "dongle_mode": {
+           "typ": "boolean",
+-          "description": "Dongle mode",
++          "description": "Dongle mode: present this device as a wireless Android Auto dongle. The Bluetooth name defaults to AndroidAuto-Dongle-<serial> (btalias must start with AndroidAuto- if set), the AA Wireless service is also advertised over BLE, no HSP headset stub is registered and no A2DP sink. The known phone is nudged with plain connects (dongle_mode_retry_ms apart) until it opens the AA Wireless RFCOMM itself; after dongle_mode_fallback_secs the normal HSP connect is used for that session. Re-pair the phone after switching. Default: false.",
++          "advanced": true
++        },
++        "dongle_mode_retry_ms": {
++          "typ": "integer",
++          "description": "Dongle mode: pause [ms] between connect nudges to the known phone. A nudge is one page and ends by itself (connected, refused or the ~5 s page timeout), so this is the gap between pages. While the dongle pages it cannot answer the phone's own connection attempts, so a gap of 100 ms or more is useful. Default: 100.",
++          "advanced": true
++        },
++        "dongle_mode_fallback_secs": {
++          "typ": "integer",
++          "description": "Dongle mode: seconds to wait for the phone to open the AA Wireless RFCOMM before falling back to the normal HSP connect for this session (0 = never). Default: 10.",
+           "advanced": true
+         },
+         "quick_reconnect": {
+-- 
+2.43.0
+

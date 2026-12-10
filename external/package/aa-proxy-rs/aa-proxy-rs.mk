@@ -42,7 +42,7 @@ endif
 # media, overlay, companion-bt and web-ui are cargo features since patch 0013
 # (default on); --no-default-features drops them too, so boards that keep the
 # full feature set name them explicitly.
-AA_PROXY_RS_FULL_FEATURES = media,overlay,companion-bt,web-ui
+AA_PROXY_RS_FULL_FEATURES = media,overlay,companion-bt,web-ui,bt-audio
 ifeq ($(BR2_PACKAGE_AA_PROXY_RS),y)
 ifeq ($(findstring aaw1-cs317,$(CONFIG_DIR)),aaw1-cs317)
 # CS317 (MIB2 build): passthrough only (mitm=false, plain_link instead of
