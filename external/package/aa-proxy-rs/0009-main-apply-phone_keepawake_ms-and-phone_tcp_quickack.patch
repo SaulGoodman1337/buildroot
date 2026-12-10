@@ -1,0 +1,32 @@
+From 6ae31d4792027ddb947f0da3d5668a4058423c6d Mon Sep 17 00:00:00 2001
+From: SaulGoodman1337 <4953452+SaulGoodman1337@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 07:40:34 +0000
+Subject: [PATCH] main: apply phone_keepawake_ms and phone_tcp_quickack from
+ the config at startup
+
+---
+ src/main.rs | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/src/main.rs b/src/main.rs
+index 7d3059f..0b0a48c 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1665,6 +1665,14 @@ fn main() -> Result<()> {
+     );
+     aa_proxy_rs::latency_stats::ENABLED
+         .store(config.latency_stats, std::sync::atomic::Ordering::Relaxed);
++    aa_proxy_rs::phone_keepawake::INTERVAL_MS.store(
++        config.phone_keepawake_ms,
++        std::sync::atomic::Ordering::Relaxed,
++    );
++    aa_proxy_rs::phone_tcp::QUICKACK.store(
++        config.phone_tcp_quickack,
++        std::sync::atomic::Ordering::Relaxed,
++    );
+     let config = Arc::new(RwLock::new(config));
+     let config_json = Arc::new(RwLock::new(config_json));
+     let config_cloned = config.clone();
+-- 
+2.43.0
+
