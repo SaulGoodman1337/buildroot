@@ -29,3 +29,8 @@ BR2_PACKAGE_AA_PROXY_OBD=n
 # own slim upload page in the board overlay (/var/www/swupdate/index.html);
 # swupdate itself and POST /upload on :8080 stay (app flash, A/B fallback)
 BR2_PACKAGE_SWUPDATE_INSTALL_WEBSITE=n
+
+# A/B fallback (10.12.2026): the start is confirmed by /usr/sbin/ab-boot (S01ab-boot,
+# checks aa-proxy-rs, hardware watchdog) instead of S99bootcount-reset, which
+# confirmed every start that merely reached S99.
+BR2_PACKAGE_BOOTCOUNT_RESET=n

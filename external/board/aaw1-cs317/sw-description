@@ -1,3 +1,7 @@
+# CS317 A/B update (10.12.2026): besides bootpart/upgrade_available the update
+# sets bootlimit=3 (U-Boot falls back to the old slot on the 4th start that was
+# not confirmed, default was 5) and ab_try=<new slot> (ab-boot logs a fallback
+# and the app shows it). Confirmation: /usr/sbin/ab-boot.
 software =
 {
 	version = "0.0.0";
@@ -23,6 +27,14 @@ software =
                     {
                         name = "upgrade_available";
                         value = "1";
+                    },
+                    {
+                        name = "bootlimit";
+                        value = "3";
+                    },
+                    {
+                        name = "ab_try";
+                        value = "1";
                     }
                 );
             };
@@ -44,6 +56,14 @@ software =
                     {
                         name = "upgrade_available";
                         value = "1";
+                    },
+                    {
+                        name = "bootlimit";
+                        value = "3";
+                    },
+                    {
+                        name = "ab_try";
+                        value = "2";
                     }
                 );
             };

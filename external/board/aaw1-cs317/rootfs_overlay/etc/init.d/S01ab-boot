@@ -1,0 +1,7 @@
+#!/bin/sh
+# CS317 A/B boot guard (see /usr/sbin/ab-boot). Starts first and runs in the
+# background, so it also covers a start that hangs in a later init script.
+case "$1" in
+  start|"") /usr/sbin/ab-boot </dev/null >/dev/null 2>&1 & ;;
+esac
+exit 0

@@ -23,7 +23,11 @@ echo "Running boot script"
 # was clocked out (~150 KB/s, 0.2-0.4 s for a 30-60 KB boot log). quiet only
 # limits the CONSOLE to warnings and worse; dmesg keeps every line (bootdiag
 # reads it from there).
-setenv bootargs "console=${console} rw root=/dev/mmcblk0p${bootpart} rootfstype=ext4 rootwait quiet systemd.machine_id=${cpuid#} bcmdhd.dhd_idletime=0"
+# panic=5 (A/B fallback, 10.12.2026): after a kernel panic (CONFIG_PANIC_ON_OOPS
+# is set, so an oops too) the kernel resets the board after 5 s instead of
+# hanging forever. Only a start that ends in a reset is counted by U-Boot
+# (bootcount/bootlimit), so without it a panicking new slot never fell back.
+setenv bootargs "console=${console} rw root=/dev/mmcblk0p${bootpart} rootfstype=ext4 rootwait quiet panic=5 systemd.machine_id=${cpuid#} bcmdhd.dhd_idletime=0"
 
 load ${devtype} ${devnum}:${bootpart} ${kernel_addr_r} ${prefix}${kernelimg}
 

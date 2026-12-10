@@ -1,0 +1,211 @@
+#!/bin/sh
+# CS317 A/B boot guard + status (Dongle-4, 10.12.2026).
+#
+# How an update works on this dongle:
+#  - swupdate writes the .swu into the INACTIVE rootfs slot (p1 or p2) and then
+#    sets the U-Boot env: bootpart=<new slot>, upgrade_available=1,
+#    bootlimit=3, ab_try=<new slot> (board/aaw1-cs317/sw-description).
+#  - U-Boot (cpebit u-boot, evb_rv1126.h, CONFIG_BOOTCOUNT_ENV) counts every
+#    start in "bootcount" while upgrade_available=1. Once bootcount > bootlimit
+#    it runs altbootcmd: switch bootpart to the other slot, upgrade_available=0,
+#    bootcount=0. That is the automatic fallback to the old slot.
+#  - The fallback only works if a failing start really ENDS in a reset. A
+#    kernel panic does (panic=5 in boot.cmd). A hanging userspace or an
+#    aa-proxy-rs that never comes up did not: the old S99bootcount-reset
+#    confirmed every start that merely reached S99.
+#
+# This guard (started from S01ab-boot, before every other init script):
+#  - status: writes /run/ab.json (served by swupdate on :8080 as /ab.json
+#    through a symlink in the image, so the app can read it over bridge 9997
+#    even when aa-proxy-rs is broken). No eMMC writes.
+#  - trial start (upgrade_available=1): arms the hardware watchdog and feeds it
+#    while it waits for aa-proxy-rs: same pid on two checks 3 s apart and, if
+#    its web server is on (config.toml "webserver"), an answer to GET /version.
+#    OK -> confirm (upgrade_available=0, bootcount=0, ab_try cleared).
+#    No answer within AB_DEADLINE s -> log the reason and reboot; if reboot
+#    hangs the watchdog resets the board. After bootlimit failed starts U-Boot
+#    falls back on its own.
+#  - after a fallback (ab_try names the other slot): log it once in
+#    /data/ab-history.log and show it in ab.json.
+#
+# dw_wdt on RV1126 has no reset line, so it cannot be stopped once armed: after
+# the magic close the kernel watchdog core keeps it fed (WDOG_HW_RUNNING). A
+# later kernel hang then resets the board, which is fine.
+
+AB_DEADLINE=${AB_DEADLINE:-90}
+# paths can be overridden for the host test (board/aaw1-cs317/tests/ab-boot-test.sh)
+HIST=${AB_HIST:-/data/ab-history.log}
+JSON=${AB_JSON:-/run/ab.json}
+WD=${AB_WD:-/dev/watchdog}
+CMDLINE=${AB_CMDLINE:-/proc/cmdline}
+CONF=${AB_CONF:-/etc/aa-proxy-rs/config.toml}
+
+up() { read -r u _ < /proc/uptime; echo "${u%%.*}"; }
+env_get() { fw_printenv -n "$1" 2>/dev/null; }
+log() {
+    logger -t ab-boot "$*"
+    echo "$(date '+%Y-%m-%d %H:%M:%S') up=$(up)s $*" >> "$HIST"
+    # keep the history short
+    if [ "$(wc -l < "$HIST")" -gt 200 ]; then
+        tail -n 100 "$HIST" > "$HIST.n" && mv "$HIST.n" "$HIST"
+    fi
+}
+
+cur_slot() {
+    # the slot the kernel really runs from (root=/dev/mmcblk0pN)
+    s=$(sed -n 's/.*root=\/dev\/mmcblk0p\([0-9]\).*/\1/p' "$CMDLINE")
+    echo "${s:-?}"
+}
+
+slot_version() {
+    # /etc/image-version of a slot, read from the partition itself (the /etc
+    # overlay on /data must not hide it). Read-only, no journal replay.
+    n=$1 m=/run/ab-mnt-$1 v=""
+    if [ -n "$AB_SLOTDIR" ]; then
+        head -n 1 "$AB_SLOTDIR/p$n/etc/image-version" 2>/dev/null || echo unbekannt
+        return
+    fi
+    mkdir -p "$m"
+    if mount -t ext4 -o ro,noload "/dev/mmcblk0p$n" "$m" 2>/dev/null; then
+        v=$(head -n 1 "$m/etc/image-version" 2>/dev/null)
+        [ -n "$v" ] || v=$(sed -n 's/.*build date: \(.*\)/build \1/p' "$m/etc/issue" 2>/dev/null)
+        umount "$m"
+    else
+        v="unlesbar"
+    fi
+    rmdir "$m" 2>/dev/null
+    echo "${v:-unbekannt}"
+}
+
+jstr() { printf '"%s"' "$(echo "$1" | sed 's/\\/\\\\/g; s/"/\\"/g')"; }
+
+write_json() {
+    state=$1 detail=$2
+    act=$(cur_slot)
+    oth=1; [ "$act" = 1 ] && oth=2
+    [ -n "$V_ACT" ] || V_ACT=$(slot_version "$act")
+    [ -n "$V_OTH" ] || V_OTH=$(slot_version "$oth")
+    last=$(grep -E "Rueckfall|fehlgeschlagen|bestaetigt" "$HIST" 2>/dev/null | tail -n 1)
+    {
+        printf '{"slot":%s,"bootpart":%s,"other":%s,' "$(jstr "$act")" "$(jstr "$(env_get bootpart)")" "$(jstr "$oth")"
+        printf '"version":%s,"other_version":%s,' "$(jstr "$V_ACT")" "$(jstr "$V_OTH")"
+        printf '"upgrade_available":%s,"bootcount":%s,"bootlimit":%s,' \
+            "$(jstr "$(env_get upgrade_available)")" "$(jstr "$(env_get bootcount)")" "$(jstr "$(env_get bootlimit)")"
+        printf '"state":%s,"detail":%s,"last":%s,"uptime":%s}\n' \
+            "$(jstr "$state")" "$(jstr "$detail")" "$(jstr "$last")" "$(up)"
+    } > "$JSON.n" && mv "$JSON.n" "$JSON"
+}
+
+web_port() {
+    # aa-proxy-rs web server port from config.toml ("webserver", default
+    # 0.0.0.0:80). Empty value = web server off -> no HTTP check.
+    c=$CONF
+    if grep -q '^[[:space:]]*webserver[[:space:]]*=' "$c" 2>/dev/null; then
+        v=$(sed -n 's/^[[:space:]]*webserver[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$c" | head -n 1)
+        [ -n "$v" ] && echo "${v##*:}"
+    else
+        echo 80
+    fi
+}
+
+WGET_T=""
+wget --help 2>&1 | grep -q -- '-T ' && WGET_T="-T 3"
+LASTPID=""
+
+proxy_ok() {
+    # aa-proxy-rs runs with the SAME pid as at the last check (no crash loop)
+    # and, if its web server is on, answers GET /version.
+    pid=$(pidof aa-proxy-rs 2>/dev/null)
+    [ -n "$pid" ] || { LASTPID=""; return 1; }
+    [ "$pid" = "$LASTPID" ] || { LASTPID=$pid; return 1; }
+    port=$(web_port)
+    [ -n "$port" ] || return 0
+    command -v wget >/dev/null 2>&1 || return 0
+    # shellcheck disable=SC2086
+    wget -q $WGET_T -O /dev/null "http://127.0.0.1:$port/version" 2>/dev/null
+}
+
+RESULT=""
+trial_loop() {
+    # fd 3 = /dev/watchdog (armed) or /dev/null. Always returns 0, the outcome
+    # is in RESULT (ok|fail).
+    ok=0
+    while [ "$(up)" -lt "$AB_DEADLINE" ]; do
+        echo . >&3 2>/dev/null
+        if proxy_ok; then
+            ok=$((ok + 1))
+            [ $ok -ge 2 ] && break
+        else
+            ok=0
+        fi
+        sleep 3
+    done
+    if [ $ok -ge 2 ]; then
+        RESULT=ok
+        # magic close: the kernel keeps the (unstoppable) dw_wdt fed from here on
+        printf V >&3 2>/dev/null
+    else
+        RESULT=fail
+    fi
+    return 0
+}
+
+trial() {
+    act=$1
+    log "Probestart Slot $act ($V_ACT), bootcount=$(env_get bootcount)/$(env_get bootlimit), Frist ${AB_DEADLINE}s"
+    write_json trial "wartet auf aa-proxy-rs (Frist ${AB_DEADLINE}s)"
+    # A failing redirection only skips the command (no exit of the shell), so
+    # without a watchdog the loop runs a second time on /dev/null.
+    [ -w "$WD" ] && trial_loop 3>"$WD"
+    if [ -z "$RESULT" ]; then
+        log "Watchdog nicht verfuegbar, Rueckfall nur ueber den Zeit-Neustart"
+        trial_loop 3>/dev/null
+    fi
+    if [ "$RESULT" = ok ]; then
+        # upgrade_available=0 first: on its own it already stops U-Boot from
+        # counting (bootcount_env only counts while it is 1), so a power cut
+        # between the calls cannot cause a fallback. Separate calls instead of
+        # fw_setenv -s, whose script format differs between libubootenv versions.
+        if fw_setenv upgrade_available 0; then
+            fw_setenv bootcount 0
+            fw_setenv ab_try
+            log "Slot $act bestaetigt ($V_ACT) nach $(up)s"
+            write_json ok "neuer Stand laeuft, bestaetigt"
+        else
+            log "Slot $act: fw_setenv fehlgeschlagen, U-Boot faellt spaeter zurueck"
+            write_json error "Bestaetigung konnte nicht geschrieben werden"
+        fi
+        return 0
+    fi
+    if pidof aa-proxy-rs >/dev/null 2>&1; then
+        why="aa-proxy-rs antwortet nicht auf /version"
+    else
+        why="aa-proxy-rs laeuft nicht"
+    fi
+    log "Probestart Slot $act fehlgeschlagen: $why; Neustart (bootcount=$(env_get bootcount)/$(env_get bootlimit))"
+    write_json failed "$why, Neustart"
+    sync
+    # the watchdog is no longer fed: if reboot hangs, it resets the board
+    reboot -f
+}
+
+main() {
+    act=$(cur_slot)
+    oth=1; [ "$act" = 1 ] && oth=2
+    V_ACT=$(slot_version "$act")
+    V_OTH=$(slot_version "$oth")
+    try=$(env_get ab_try)
+    if [ "$(env_get upgrade_available)" = 1 ]; then
+        trial "$act"
+        return
+    fi
+    if [ -n "$try" ] && [ "$try" != "$act" ]; then
+        log "Rueckfall: Slot $try ($V_OTH) startete nicht, zurueck auf Slot $act ($V_ACT)"
+        fw_setenv ab_try 2>/dev/null
+        write_json fallback "Slot $try startete nicht, zurueck auf Slot $act"
+        return
+    fi
+    write_json normal ""
+}
+
+main
