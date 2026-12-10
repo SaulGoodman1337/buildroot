@@ -1,0 +1,112 @@
+#!/bin/sh
+# Mainline test kernel: full boot log on the eMMC (ML-2, 10.12.2026).
+#
+# Why: a failed trial start of this kernel ends in a reboot and, after the
+# 4th start, in the A/B fallback to the 4.19 slot. pstore (RAM) survives a
+# warm reboot but not a power cut, and a wedged trial start was unplugged.
+# So this image writes its log to the userdata partition (/data, ext4, the
+# same partition for both slots). The 4.19 image reads it at its next start:
+# S00ml-debuglog installs /etc/init.d/S03ml-import into the shared /etc
+# overlay (upper dir /data/etc), that script copies the last boots into
+# /var/log/aa-proxy-ml-boot<n>.log, and the aa-proxy-rs log download
+# (/download, glob /var/log/aa-proxy-*log, = app "Logs herunterladen")
+# includes them.
+#
+# Per boot n: /data/ml-debug/boot-<n>/
+#   info.txt        cmdline, image version, U-Boot env (slot, trial, count)
+#   kmsg.log        kernel log from the first line on (/dev/kmsg, followed
+#                   live, log_buf_len=1M keeps everything before this script)
+#   messages        copy of /var/log/messages (syslog: init scripts,
+#                   hostapd-start, ab-boot, cs317-wifi/bt), when it changed
+#   aa-proxy-rs.log copy of the proxy log, when it changed
+#   bootdiag.init   init script timings (rcS)
+#   snap-<s>.txt    system state at 10/20/30/45/60/90/120/180/300/600 s
+#   snap-last.txt   state at the end (or at the ab-boot failure)
+#
+# Durability: sync after every pass (1 s in the first 3 minutes, then 5 s),
+# so a reset by the hardware watchdog or ab-boot's reboot loses at most the
+# last second. ab-boot-fail writes snap-fail.txt and syncs before the reboot.
+# Writes stop after ML_LOG_SECS (default 900 s).
+# Test hooks (tests/ml-debuglog-test.sh): ML_TEST_ROOT prefixes /etc, /run,
+# /usr, /var; ML_KMSG, ML_UPTIME and ML_SNAPSHOT replace /dev/kmsg,
+# /proc/uptime and the snapshot script. Unset on the device.
+R=${ML_TEST_ROOT:-}
+K=${ML_KMSG:-/dev/kmsg}
+U=${ML_UPTIME:-/proc/uptime}
+SNAP=${ML_SNAPSHOT:-/usr/libexec/ml-snapshot}
+[ -r $R/etc/default/ml-debug ] && . $R/etc/default/ml-debug
+D=${ML_LOG_DIR:-/data/ml-debug}
+case "$1" in start|"") ;; *) exit 0 ;; esac
+[ "${ML_LOG:-1}" = 1 ] || exit 0
+[ -n "$R" ] || mountpoint -q /data 2>/dev/null || { echo "cs317-ml: /data nicht gemountet, kein eMMC-Log" > $K; exit 0; }
+mkdir -p "$D" || exit 0
+
+# boot number, keep the last ML_LOG_KEEP boots
+n=$(cat "$D/n" 2>/dev/null); case "$n" in ''|*[!0-9]*) n=0 ;; esac
+n=$((n + 1)); echo $n > "$D/n"
+B="$D/boot-$n"; mkdir -p "$B"
+keep=${ML_LOG_KEEP:-6}
+for d in "$D"/boot-*; do
+  m=${d##*/boot-}; case "$m" in ''|*[!0-9]*) continue ;; esac
+  [ "$m" -le $((n - keep)) ] && rm -rf "$d"
+done
+echo "$B" > $R/run/ml-debug-boot
+
+# make the 4.19 image pick the logs up (shared /etc overlay on /data)
+I=$R/usr/share/ml-debug/S03ml-import
+cmp -s $I $R/etc/init.d/S03ml-import 2>/dev/null || cp $I $R/etc/init.d/S03ml-import
+
+up() { read -r u _ < $U; echo "$u"; }
+{
+  echo "ML-Debuglog Start $n, up=$(up)s, $(date '+%Y-%m-%d %H:%M:%S')"
+  echo "--- uname"; uname -a
+  echo "--- image"; cat /etc/image-version /etc/cs317-kernel 2>&1
+  echo "--- cmdline"; cat /proc/cmdline
+  echo "--- U-Boot env"; fw_printenv bootpart upgrade_available bootcount bootlimit ab_try 2>&1
+  echo "--- mounts"; cat /proc/mounts
+  echo "--- partitions"; cat /proc/partitions
+} > "$B/info.txt" 2>&1
+echo "cs317-ml: eMMC-Log aktiv: $B" > $K 2>/dev/null
+sync
+
+(
+  # kernel log follower; /dev/kmsg starts at the oldest record still in
+  # the buffer. After an overrun (EPIPE) cat ends; the loop below reopens it
+  # (lines after such a mark may be duplicates).
+  cat $K >> "$B/kmsg.log" 2>/dev/null &
+  kp=$!
+
+  cpy() { # $1 src $2 dst name: copy when the size changed
+    [ -f "$1" ] || return
+    s=$(wc -c < "$1" 2>/dev/null)
+    eval "o=\${sz_$3:-x}"
+    [ "$s" = "$o" ] && return
+    cp "$1" "$B/$2" 2>/dev/null && eval "sz_$3=$s"
+  }
+  snaps=" 10 20 30 45 60 90 120 180 300 600 "
+  end=${ML_LOG_SECS:-900}
+  while :; do
+    t=$(up); t=${t%.*}
+    if ! kill -0 $kp 2>/dev/null; then
+      echo "=== kmsg neu geoeffnet up=${t}s (Ueberlauf, folgende Zeilen evtl. doppelt)" >> "$B/kmsg.log"
+      cat $K >> "$B/kmsg.log" 2>/dev/null &
+      kp=$!
+    fi
+    cpy $R/var/log/messages messages m
+    cpy $R/var/log/aa-proxy-rs.log aa-proxy-rs.log a
+    cpy $R/run/bootdiag.init bootdiag.init b
+    for s in $snaps; do
+      if [ "$t" -ge "$s" ] && [ ! -e "$B/snap-$s.txt" ]; then
+        $SNAP > "$B/snap-$s.txt" 2>&1
+      fi
+    done
+    sync
+    [ "$t" -ge "$end" ] && break
+    if [ "$t" -lt 180 ]; then sleep 1; else sleep 5; fi
+  done
+  $SNAP > "$B/snap-last.txt" 2>&1
+  kill $kp 2>/dev/null
+  echo "=== Logger Ende up=$(up)s" >> "$B/kmsg.log"
+  sync
+) </dev/null >/dev/null 2>&1 &
+exit 0

@@ -10,13 +10,32 @@
 #  - hci_uart bcm_bdaddr: BD address from the U-Boot env (ethaddr), exactly what
 #    the BSP image passes to brcm_patchram_plus --bd_addr, so phone pairings
 #    stay valid when switching between the two kernels (own kernel patch).
+#  - ML-2 debug image (/etc/default/ml-debug): brcmfmac debug=<mask>
+#    (CONFIG_BRCMDBG=y) and dynamic debug for btbcm.c/hci_bcm.c, so the
+#    firmware/NVRAM names, the chip id, the BT firmware download and the baud
+#    rate switch show up in the kernel log (eMMC log, S00ml-debuglog).
 [ -r /etc/default/cs317-tune ] && . /etc/default/cs317-tune
+[ -r /etc/default/ml-debug ] && . /etc/default/ml-debug
 case "$1" in
   start|"")
+    if [ -n "$ML_BRCMF_DEBUG" ]; then
+      # with CONFIG_DYNAMIC_DEBUG the brcmf_dbg output (__brcmf_dbg ->
+      # pr_debug) must also be switched on by dyndbg
+      modprobe brcmfmac idletime="${BRCMF_IDLETIME:-0}" debug=$ML_BRCMF_DEBUG 'dyndbg="func __brcmf_dbg +p"' ||
+        logger -t cs317-wifi "modprobe brcmfmac fehlgeschlagen"
+    else
     modprobe brcmfmac idletime="${BRCMF_IDLETIME:-0}" || logger -t cs317-wifi "modprobe brcmfmac fehlgeschlagen"
+    fi
     BDADDR="$(fw_printenv -n ethaddr 2>/dev/null)"
     [ -n "$BDADDR" ] || logger -t cs317-bt "kein ethaddr im U-Boot-Env, BT-Adresse = Chip-Vorgabe"
+    if [ "${ML_BT_DYNDBG:-0}" = 1 ]; then
+      # btbcm is a dependency of hci_uart: load it first with its own dyndbg
+      modprobe btbcm 'dyndbg=+p' 2>/dev/null
+      modprobe hci_uart ${BDADDR:+bcm_bdaddr=$BDADDR} 'dyndbg="file hci_bcm.c +p"' ||
+        logger -t cs317-bt "modprobe hci_uart fehlgeschlagen"
+    else
     modprobe hci_uart ${BDADDR:+bcm_bdaddr=$BDADDR} || logger -t cs317-bt "modprobe hci_uart fehlgeschlagen"
+    fi
     # the rest of the boot (hostapd-start, aa-proxy-rs) expects wlan0 like
     # with bcmdhd: wait for the async firmware load, 100 ms steps, 15 s max
     for _ in $(seq 1 150); do

@@ -28,8 +28,8 @@ BOOT="setenv devtype mmc; setenv devnum 1; setenv prefix /boot/; setenv kernel_a
 o=$(ub "setenv bootpart 2; setenv upgrade_available 1; $BOOT")
 echo "$o" | grep -q "MW 0xff680004 0x000000ff" && echo "$o" | grep -q "MW 0xff68000c 0x00000076" \
   && echo "$o" | grep -q "MW 0xff680000 0x00000001" && ok "trial: dw_wdt TORR/CRR/CR written" || bad "trial: watchdog writes missing"
-echo "$o" | grep "^BOOTARGS=" | grep -q "root=/dev/mmcblk0p2 .*rootwait=15 quiet panic=5 .*watchdog.open_timeout=120" \
-  && ok "trial: bootargs root p2, rootwait=15, panic=5, open_timeout" || bad "trial: $(echo "$o" | grep ^BOOTARGS=)"
+echo "$o" | grep "^BOOTARGS=" | grep -q "root=/dev/mmcblk0p2 .*rootwait=15 panic=5 .*loglevel=8 initcall_debug log_buf_len=1M watchdog.open_timeout=120" \
+  && ok "trial: bootargs root p2, rootwait=15, panic=5, debug args, open_timeout" || bad "trial: $(echo "$o" | grep ^BOOTARGS=)"
 echo "$o" | grep -q "BOOTZ 0x2000000 - 0x3000000" && ok "trial: bootz reached" || bad "trial: no bootz"
 
 # 2) confirmed start: no watchdog, no open_timeout

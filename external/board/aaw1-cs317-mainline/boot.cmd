@@ -22,6 +22,13 @@ echo "Running boot script (Linux mainline)"
 #    whole kernel log of a failed start survives the warm reset and shows up
 #    after the fallback in /var/log/aa-proxy-pstore.log. Costs ~0.3 s of UART
 #    output per boot, acceptable for the test variant.
+#  - debug image (ML-2, Daniel 10.12.2026 "Log mit allen drum und dran"):
+#    loglevel=8 sends debug messages to the console as well, so pstore's
+#    console record also holds them; initcall_debug logs every initcall and
+#    driver probe with its duration (a hanging probe is the last "calling"
+#    line); log_buf_len=1M keeps the whole boot in the kernel buffer until
+#    S00ml-debuglog copies it to /data/ml-debug. Together ~1-2 s more UART
+#    output per boot.
 # No init= here on purpose (CONFIG_CMDLINE_EXTEND, see the BSP boot.cmd).
 # Trial start (upgrade_available=1, set by swupdate until ab-boot confirms):
 # start the hardware watchdog (dw_wdt @ 0xff680000) already here, so that a
@@ -44,7 +51,7 @@ if test "${upgrade_available}" = "1"; then
   setenv wdtargs "watchdog.open_timeout=120"
 fi
 
-setenv bootargs "console=${console} rw root=/dev/mmcblk0p${bootpart} rootfstype=ext4 rootwait=15 panic=5 systemd.machine_id=${cpuid#} ${wdtargs}"
+setenv bootargs "console=${console} rw root=/dev/mmcblk0p${bootpart} rootfstype=ext4 rootwait=15 panic=5 systemd.machine_id=${cpuid#} loglevel=8 initcall_debug log_buf_len=1M ${wdtargs}"
 
 load ${devtype} ${devnum}:${bootpart} ${kernel_addr_r} ${prefix}${kernelimg}
 

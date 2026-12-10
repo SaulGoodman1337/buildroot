@@ -107,7 +107,40 @@ Nutzen gering (Latenz entsteht auf Luftstrecke und im Telefon), daher als A/B-Te
 5. Ohne `quiet` (ab ML-2) landet das ganze Kernel-Log im ramoops-Konsolenpuffer.
    Der nächste Start (egal welcher Kernel) holt pstore per `S02pstore` nach
    `/var/log/aa-proxy-pstore.log` (RAM). Das landet im Log-Download der App
-   (`/download`). Auf die eMMC wird dafür nichts geschrieben.
+   (`/download`). Dafür wird nichts auf die eMMC geschrieben (das eMMC-Log
+   kommt zusätzlich hinzu, siehe unten).
+
+### Debug-Log auf der eMMC (ab ML-2, Daniel 10.12.2026)
+
+Daniel: „Bau ein Kernel 7er Image was sein Log mit allen drum und dran im emmc
+schreibt. Das holen wir uns nach dem a/b Switch und debuggen." Nur dieses
+Testkernel-Image schreibt auf die eMMC, die 4.19-Images bleiben RAM-only.
+
+- `S00ml-debuglog` (erstes Init-Skript) legt pro Start `/data/ml-debug/boot-<n>/`
+  an (userdata-Partition, beide Slots sehen sie; die letzten 6 Starts bleiben):
+  `info.txt` (cmdline, Image, U-Boot-Env Slot/Probestart/Zähler), `kmsg.log`
+  (Kernel-Log ab der ersten Zeile, `/dev/kmsg` live mitgelesen, `log_buf_len=1M`),
+  Kopien von `messages`, `aa-proxy-rs.log`, `bootdiag.init` (bei Änderung),
+  `snap-<s>.txt` (Systemzustand nach 10/20/30/45/60/90/120/180/300/600 s:
+  ab.json, Env, ps, Module, Netz, UDC, hci0/hciconfig/btmgmt, serdev und
+  UART-Zähler, Interrupts, mmc ios, SDIO-Funktionen, Takte, Regler, GPIO,
+  devices_deferred, Ende des Proxy-Logs) und `snap-last.txt`.
+  `sync` nach jedem Durchlauf (1 s in den ersten 3 min, dann 5 s), Ende nach
+  900 s. `ab-boot-fail` schreibt vor dem Neustart `snap-fail.txt` und synct.
+- Mehr Kernel-Ausgaben: `loglevel=8 initcall_debug log_buf_len=1M` (boot.cmd),
+  `CONFIG_DYNAMIC_DEBUG=y` + `CONFIG_BRCMDBG=y`; S10 lädt brcmfmac mit
+  `debug=0x4` (INFO) und dyndbg für `__brcmf_dbg`, btbcm und `hci_bcm.c` mit dyndbg
+  (Chip-ID, Firmware-Download, Baudratenwechsel, BD-Adresse).
+  Einstellungen in `/etc/default/ml-debug` (`ML_LOG=0` schaltet das eMMC-Log ab).
+- Auslesen unter 4.19: `S00ml-debuglog` kopiert `/usr/share/ml-debug/S03ml-import`
+  nach `/etc/init.d/`. `/etc` ist ein Overlay mit Upper-Dir `/data/etc`, also
+  läuft das Skript nach dem A/B-Rückfall auch im 4.19-Image. Es kopiert die
+  letzten 4 ML-Starts nach `/var/log/aa-proxy-ml-boot<n>.log` und
+  `/data/ab-history.log` nach `/var/log/aa-proxy-ab-history.log` (RAM). Der
+  Log-Download von aa-proxy-rs (`/download`, Glob `/var/log/aa-proxy-*log`)
+  enthält sie: App „Logs herunterladen“ oder Browser `http://10.0.0.1/download`.
+  Löscht man `/data/ml-debug`, entfernt sich `S03ml-import` beim nächsten Start selbst.
+- Host-Test: `sh tests/ml-debuglog-test.sh` (busybox sh und dash).
 
 Ein Hänger ohne Panic vor dem Userspace (z. B. falsche Spannung) wird nicht
 automatisch erkannt: dann Dongle ab- und anstecken, nach 4 Starts greift der

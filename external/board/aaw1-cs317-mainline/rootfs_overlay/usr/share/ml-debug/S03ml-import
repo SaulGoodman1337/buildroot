@@ -1,0 +1,38 @@
+#!/bin/sh
+# Import of the mainline test kernel's eMMC debug log (ML-2, 10.12.2026).
+# Installed into /etc/init.d/ at runtime by S00ml-debuglog of the mainline
+# image. /etc is an overlay with its upper dir on /data (shared by both A/B
+# slots), so this script also runs in the 4.19 image after the A/B fallback.
+# It copies the last ML boots from /data/ml-debug/boot-<n>/ into
+# /var/log/aa-proxy-ml-boot<n>.log (RAM) and the A/B history into
+# /var/log/aa-proxy-ab-history.log. The aa-proxy-rs log download (/download,
+# glob /var/log/aa-proxy-*log; app "Logs herunterladen", or in the browser
+# http://10.0.0.1/download) then contains them. Reads only, writes nothing
+# to the eMMC. Removes itself when /data/ml-debug is gone (delete that
+# directory to get rid of both).
+# Test hook: ML_TEST_ROOT prefixes /etc, /run, /var (tests/ml-debuglog-test.sh)
+R=${ML_TEST_ROOT:-}
+D=${ML_LOG_DIR:-/data/ml-debug}
+case "$1" in start|"") ;; *) exit 0 ;; esac
+[ -d "$D" ] || { rm -f $R/etc/init.d/S03ml-import; exit 0; }
+n=$(cat "$D/n" 2>/dev/null); case "$n" in ''|*[!0-9]*) exit 0 ;; esac
+cur=$(cat $R/run/ml-debug-boot 2>/dev/null)
+k=0; i=$n; got=""
+while [ $i -gt 0 ] && [ $k -lt 4 ]; do
+  b="$D/boot-$i"
+  if [ -d "$b" ] && [ "$b" != "$cur" ]; then
+    {
+      echo "##### ML-Debuglog $b, gelesen von $(uname -r) ($(head -n 1 /etc/image-version 2>/dev/null)) $(date '+%Y-%m-%d %H:%M:%S')"
+      for f in info.txt bootdiag.init snap-fail.txt snap-last.txt "$b"/snap-[0-9]*.txt messages aa-proxy-rs.log kmsg.log; do
+        f=${f##*/}; [ -f "$b/$f" ] || continue
+        echo; echo "##### $f ($(wc -c < "$b/$f") B)"; cat "$b/$f"
+      done
+    } > $R/var/log/aa-proxy-ml-boot$i.log 2>&1
+    got="$got $i"; k=$((k + 1))
+  fi
+  i=$((i - 1))
+done
+H=${ML_AB_HIST:-/data/ab-history.log}
+[ -f "$H" ] && cp "$H" $R/var/log/aa-proxy-ab-history.log
+logger -t ml-import "ML-Debuglogs nach /var/log/aa-proxy-ml-boot*.log:${got:- keine}"
+exit 0

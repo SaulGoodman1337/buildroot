@@ -41,6 +41,10 @@ CONFIG_DETECT_HUNG_TASK=y
 CONFIG_MAGIC_SYSRQ=y
 CONFIG_MAGIC_SYSRQ_DEFAULT_ENABLE=0x0
 CONFIG_DEBUG_FS=y
+# ML-2 Debug-Image (10.12.2026): dyndbg fuer hci_uart/btbcm/bluetooth per
+# Kommandozeile (boot.cmd), kostet ~100 KB Kernel, kein Laufzeit-Overhead
+# solange die Ausgaben aus sind.
+CONFIG_DYNAMIC_DEBUG=y
 CONFIG_DEBUG_USER=y
 CONFIG_CMDLINE="user_debug=31"
 CONFIG_CMDLINE_EXTEND=y
@@ -202,7 +206,8 @@ CONFIG_BRCMFMAC_SDIO=y
 CONFIG_BRCMFMAC_USB=n
 CONFIG_BRCMFMAC_PCIE=n
 CONFIG_BRCM_TRACING=n
-CONFIG_BRCMDBG=n
+# ML-2 Debug-Image: brcmf_dbg-Ausgaben, Maske per brcmfmac debug= (S10)
+CONFIG_BRCMDBG=y
 
 # ---- Bluetooth (BCM4345C0 an UART0, hci_bcm statt brcm_patchram_plus) ----
 CONFIG_BT=y

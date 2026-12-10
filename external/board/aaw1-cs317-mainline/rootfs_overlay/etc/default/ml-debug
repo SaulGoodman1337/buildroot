@@ -1,0 +1,20 @@
+# Mainline test kernel, debug log on the eMMC (ML-2, 10.12.2026).
+# Read by S00ml-debuglog, S10brcm_patchram and /usr/libexec/ml-snapshot.
+# This image writes on purpose to the eMMC (Daniel 10.12.2026: "Bau ein
+# Kernel 7er Image was sein Log mit allen drum und dran im emmc schreibt").
+# Only this test kernel does it, the 4.19 images stay RAM-only.
+
+# 0 = no eMMC log at all (pstore/RAM only, like before ML-2)
+ML_LOG=1
+# directory on the shared userdata partition (both A/B slots see it)
+ML_LOG_DIR=/data/ml-debug
+# how many boots of this kernel are kept (boot-<n>, the oldest is deleted)
+ML_LOG_KEEP=6
+# seconds after boot during which the logger runs (then a last snapshot)
+ML_LOG_SECS=900
+# brcmfmac debug mask (CONFIG_BRCMDBG=y in this kernel): 0x4 = INFO
+# (chip, firmware/NVRAM/CLM files, country), errors always show.
+ML_BRCMF_DEBUG=0x4
+# 1 = dynamic debug for the BT setup path (btbcm.c, hci_bcm.c): chip id,
+# firmware name and download, baud rate switch, BD address
+ML_BT_DYNDBG=1

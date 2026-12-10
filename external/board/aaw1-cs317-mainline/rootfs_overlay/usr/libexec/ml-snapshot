@@ -1,0 +1,49 @@
+#!/bin/sh
+# Mainline test kernel: one snapshot of the system state to stdout (ML-2).
+# Called by S00ml-debuglog (snap-<s>.txt on /data/ml-debug/boot-<n>/) and by
+# ab-boot-fail (snap-fail.txt). Read-only, every command bounded.
+up() { read -r u _ < /proc/uptime; echo "$u"; }
+mountpoint -q /sys/kernel/debug 2>/dev/null || mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null
+sec() { echo; echo "--- $*"; }
+# run a command for at most 3 s (a stuck HCI socket must not block the logger)
+t3() {
+  "$@" </dev/null 2>&1 &
+  p=$!; i=0
+  while kill -0 $p 2>/dev/null && [ $i -lt 15 ]; do usleep 200000 2>/dev/null || sleep 1; i=$((i + 1)); done
+  kill $p 2>/dev/null
+}
+echo "=== Snapshot up=$(up)s $(date '+%Y-%m-%d %H:%M:%S') $(uname -r)"
+sec "ab-boot (/run/ab.json)"; cat /run/ab.json 2>&1
+sec "U-Boot env"; fw_printenv bootpart upgrade_available bootcount bootlimit ab_try 2>&1
+sec "uptime/load"; cat /proc/uptime /proc/loadavg
+sec "/run"; ls -l /run 2>&1
+sec "ps"; ps 2>&1
+sec "modules"; cat /proc/modules 2>&1
+sec "net"; ip addr 2>&1; iw dev 2>&1
+sec "wlan0 station dump"; t3 iw dev wlan0 station dump | head -n 40
+sec "hostapd"; pidof hostapd 2>&1; tail -n 40 /var/log/hostapd* 2>/dev/null
+sec "udc"; for u in /sys/class/udc/*; do echo "$u: $(cat $u/state 2>&1)"; done
+sec "usb gadget"; ls /sys/kernel/config/usb_gadget/ 2>&1; cat /sys/kernel/config/usb_gadget/*/UDC 2>&1
+sec "bluetooth sysfs"; ls -l /sys/class/bluetooth/ 2>&1
+for h in /sys/class/bluetooth/hci*; do
+  [ -e "$h" ] || continue
+  echo "$h: address=$(cat $h/address 2>/dev/null) type=$(cat $h/type 2>/dev/null) bus=$(cat $h/bus 2>/dev/null)"
+done
+sec "hciconfig"; t3 hciconfig -a | head -n 40
+sec "bluetoothd"; pidof bluetoothd 2>&1
+sec "btmgmt info"; t3 btmgmt info | head -n 30
+sec "serdev / tty"; ls -l /sys/bus/serial/devices/ 2>&1; cat /proc/tty/driver/serial 2>&1
+sec "rfkill"; for r in /sys/class/rfkill/rfkill*; do echo "$r: $(cat $r/name 2>/dev/null) type=$(cat $r/type 2>/dev/null) soft=$(cat $r/soft 2>/dev/null) hard=$(cat $r/hard 2>/dev/null)"; done
+sec "interrupts"; cat /proc/interrupts 2>&1
+sec "mmc ios"; for i in /sys/kernel/debug/mmc*/ios; do echo "$i"; cat "$i" 2>&1; done
+sec "sdio func"; for f in /sys/bus/sdio/devices/*; do echo "$f vendor=$(cat $f/vendor 2>/dev/null) device=$(cat $f/device 2>/dev/null) driver=$(basename "$(readlink $f/driver 2>/dev/null)")"; done
+sec "clk (32k/sdio/mmc/uart/usb)"; grep -i -E "32k|sdio|mmc|emmc|uart|usb|otg" /sys/kernel/debug/clk/clk_summary 2>&1 | head -n 60
+sec "regulators"; head -n 60 /sys/kernel/debug/regulator/regulator_summary 2>&1
+sec "gpio"; cat /sys/kernel/debug/gpio 2>&1 | head -n 80
+sec "cpufreq"; cat /sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq /sys/devices/system/cpu/cpufreq/policy0/scaling_governor 2>&1
+sec "thermal"; cat /sys/class/thermal/thermal_zone*/temp 2>&1
+sec "meminfo"; head -n 8 /proc/meminfo
+sec "deferred probe"; cat /sys/kernel/debug/devices_deferred 2>&1
+sec "drivers ohne Geraet (platform)"; for d in /sys/bus/platform/devices/*; do [ -e "$d/driver" ] || echo "${d##*/}"; done 2>/dev/null | head -n 80
+sec "aa-proxy-rs.log (Ende)"; tail -n 60 /var/log/aa-proxy-rs.log 2>&1
+exit 0

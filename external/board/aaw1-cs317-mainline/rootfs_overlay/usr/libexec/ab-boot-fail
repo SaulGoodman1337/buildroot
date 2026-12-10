@@ -4,7 +4,18 @@
 # (ramoops pmsg zone, RAM only, survives the warm reboot). Whichever kernel
 # starts next, also the BSP 4.19 one after the A/B fallback, shows it in
 # /var/log/aa-proxy-pstore.log (S02pstore). No eMMC write. Red LED on.
+# ML-2 debug image: additionally a last snapshot into the eMMC log of this
+# boot (/data/ml-debug/boot-<n>/snap-fail.txt, see S00ml-debuglog) plus sync,
+# before ab-boot reboots. ab-boot gives the hook 10 s (AB_FAILHOOK_MAX), the
+# snapshot bounds its slow commands to 3 s each.
 echo 255 > /sys/class/leds/rgb-red/brightness 2>/dev/null
+B=$(cat /run/ml-debug-boot 2>/dev/null)
+if [ -n "$B" ] && [ -d "$B" ]; then
+  { echo "ab-boot Fehlstart: $1"; /usr/libexec/ml-snapshot; } > "$B/snap-fail.txt" 2>&1
+  cp /var/log/messages "$B/messages" 2>/dev/null
+  cp /var/log/aa-proxy-rs.log "$B/aa-proxy-rs.log" 2>/dev/null
+  sync
+fi
 [ -c /dev/pmsg0 ] || exit 0
 {
   echo "=== ab-boot Fehlstart $(date '+%Y-%m-%d %H:%M:%S') $(uname -r)"
