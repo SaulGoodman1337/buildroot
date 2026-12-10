@@ -22,6 +22,11 @@ FILES=("${CONFIG_DIR}/common.part")
 [[ "$ARG" == rpi* ]] && FILES+=("${CONFIG_DIR}/common_rpi.part")
 [[ "$ARG" == aaw* ]] && FILES+=("${CONFIG_DIR}/common_aaw.part")
 
+# A "<board>-mainline" variant (mainline kernel instead of the vendor BSP
+# kernel) starts from the full defconfig of <board> and only overrides what
+# differs, so package/overlay changes of the base board reach it as well.
+[[ "$ARG" == *-mainline ]] && FILES+=("${CONFIG_DIR}/${ARG%-mainline}_defconfig")
+
 # Finally, add the board-specific defconfig
 FILES+=("${CONFIG_DIR}/${ARG}_defconfig")
 

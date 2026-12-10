@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Daniel Golle <daniel@makrotopia.org>
+Date: Thu, 10 Dec 2026 10:26:04 +0000
+Subject: [PATCH 04/16] phy: rockchip: inno-usb2: skip chg detect without regs
+
+Taken from OpenWrt target/linux/rockchip/patches-6.18/170-04-phy-rockchip-inno-usb2-skip-chg-detect-without-regs.patch (openwrt a16b5d8), rebased onto Linux 7.3.8.
+---
+ drivers/phy/rockchip/phy-rockchip-inno-usb2.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/drivers/phy/rockchip/phy-rockchip-inno-usb2.c b/drivers/phy/rockchip/phy-rockchip-inno-usb2.c
+index fca30af8e..07ec4b34d 100644
+--- a/drivers/phy/rockchip/phy-rockchip-inno-usb2.c
++++ b/drivers/phy/rockchip/phy-rockchip-inno-usb2.c
+@@ -711,6 +711,11 @@ static void rockchip_usb2phy_otg_sm_work(struct work_struct *work)
+ 			return;
+ 		} else if (vbus_attach) {
+ 			dev_dbg(&rport->phy->dev, "vbus_attach\n");
++			if (!rphy->phy_cfg->chg_det.dp_det.offset &&
++			    rphy->chg_state == USB_CHG_STATE_UNDEFINED) {
++				rphy->chg_type = POWER_SUPPLY_TYPE_USB;
++				rphy->chg_state = USB_CHG_STATE_DETECTED;
++			}
+ 			switch (rphy->chg_state) {
+ 			case USB_CHG_STATE_UNDEFINED:
+ 				schedule_delayed_work(&rport->chg_work, 0);

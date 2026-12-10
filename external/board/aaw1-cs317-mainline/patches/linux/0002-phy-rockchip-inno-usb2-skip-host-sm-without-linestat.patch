@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Daniel Golle <daniel@makrotopia.org>
+Date: Thu, 10 Dec 2026 10:26:03 +0000
+Subject: [PATCH 02/16] phy: rockchip: inno-usb2: skip host sm without
+ linestate
+
+Taken from OpenWrt target/linux/rockchip/patches-6.18/170-02-phy-rockchip-inno-usb2-skip-host-sm-without-linestate.patch (openwrt a16b5d8), rebased onto Linux 7.3.8.
+---
+ drivers/phy/rockchip/phy-rockchip-inno-usb2.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/drivers/phy/rockchip/phy-rockchip-inno-usb2.c b/drivers/phy/rockchip/phy-rockchip-inno-usb2.c
+index de328fa6c..fca30af8e 100644
+--- a/drivers/phy/rockchip/phy-rockchip-inno-usb2.c
++++ b/drivers/phy/rockchip/phy-rockchip-inno-usb2.c
+@@ -562,6 +562,10 @@ static int rockchip_usb2phy_init(struct phy *phy)
+ 			dev_dbg(&rport->phy->dev, "mode %d\n", rport->mode);
+ 		}
+ 	} else if (rport->port_id == USB2PHY_PORT_HOST) {
++		/* Without a linestate status the host controller owns power */
++		if (!rport->port_cfg->utmi_ls.offset)
++			goto out;
++
+ 		if (rport->port_cfg->disfall_en.offset) {
+ 			rport->host_disconnect = true;
+ 			ret = rockchip_usb2phy_enable_host_disc_irq(rphy, rport, true);
