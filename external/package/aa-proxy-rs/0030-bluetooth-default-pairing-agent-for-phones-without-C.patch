@@ -1,0 +1,333 @@
+From 1a5420bac9d13d7519a48ce4b63fa8a1f839276b Mon Sep 17 00:00:00 2001
+From: SaulGoodman1337 <4953452+SaulGoodman1337@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 19:43:15 +0000
+Subject: [PATCH] bluetooth: default pairing agent for phones without Companion
+ BT
+
+The Companion Classic BT pairing agent was the only default BlueZ agent
+aa-proxy-rs registered. With enable_companion_bt = false or without the
+companion-bt cargo feature, bluetoothd had no agent to answer a phone's
+Secure Simple Pairing request, so a new pairing never finished (Android
+stays at "Pairing..."). Bonded phones kept working, so it went unnoticed
+until the dongle_mode alias change made the phone pair again.
+
+Register a plain phone pairing agent (accept, trust, authorize service,
+like the Companion agent) whenever the Companion one is not started. It
+is kept in companion_pairing_agent so the HU pairing window cleanup keeps
+the adapter pairable as before.
+---
+ src/bluetooth.rs      |  69 ++++++++++++++++++--------
+ src/lib.rs            |   1 +
+ src/main.rs           |   5 +-
+ src/pairing_agent.rs  | 111 ++++++++++++++++++++++++++++++++++++++++++
+ src/stub/media_tap.rs |   6 ++-
+ src/web.rs            |   5 +-
+ 6 files changed, 174 insertions(+), 23 deletions(-)
+ create mode 100644 src/pairing_agent.rs
+
+diff --git a/src/bluetooth.rs b/src/bluetooth.rs
+index 0652eab..bf2942f 100644
+--- a/src/bluetooth.rs
++++ b/src/bluetooth.rs
+@@ -4640,11 +4640,17 @@ pub async fn init(
+         };
+         match adapter.advertise(adv).await {
+             Ok(handle) => {
+-                info!("{} 🥏 dongle_mode: BLE advertisement of the AA Wireless service started", NAME);
++                info!(
++                    "{} 🥏 dongle_mode: BLE advertisement of the AA Wireless service started",
++                    NAME
++                );
+                 Some(handle)
+             }
+             Err(e) => {
+-                warn!("{} 🥏 dongle_mode: BLE advertisement failed: {} (continuing without)", NAME, e);
++                warn!(
++                    "{} 🥏 dongle_mode: BLE advertisement failed: {} (continuing without)",
++                    NAME, e
++                );
+                 None
+             }
+         }
+@@ -4698,14 +4704,18 @@ fn dongle_mode_alias_ok(alias: &str) -> bool {
+ /// connected yet. In dongle_mode there is no HSP stub, so the phone decides itself to open
+ /// the AA Wireless RFCOMM once the link is up; errors are expected and ignored.
+ async fn dongle_mode_nudge(adapter: &Adapter, addresses: &[Address]) {
+-    let attempt_timeout =
+-        connect_attempt_timeout(BT_CONNECT_ATTEMPT_TIMEOUT_SECS.load(std::sync::atomic::Ordering::Relaxed));
++    let attempt_timeout = connect_attempt_timeout(
++        BT_CONNECT_ATTEMPT_TIMEOUT_SECS.load(std::sync::atomic::Ordering::Relaxed),
++    );
+     for addr in addresses {
+         let Ok(device) = adapter.device(*addr) else {
+             continue;
+         };
+         if device.is_connected().await.unwrap_or(false) {
+-            debug!("{} 🧲 (dongle_mode) {} already connected, waiting for its AA RFCOMM", NAME, addr);
++            debug!(
++                "{} 🧲 (dongle_mode) {} already connected, waiting for its AA RFCOMM",
++                NAME, addr
++            );
+             continue;
+         }
+         let dev_name = match device.name().await {
+@@ -4718,9 +4728,15 @@ async fn dongle_mode_nudge(adapter: &Adapter, addresses: &[Address]) {
+         );
+         match timeout(attempt_timeout, device.connect()).await {
+             Ok(Ok(())) => {}
+-            Ok(Err(e)) => debug!("{} (dongle_mode) connect() to {} returned {:?} (ignored)", NAME, addr, e),
++            Ok(Err(e)) => debug!(
++                "{} (dongle_mode) connect() to {} returned {:?} (ignored)",
++                NAME, addr, e
++            ),
+             Err(_) => {
+-                debug!("{} (dongle_mode) connect() to {} timed out (ignored)", NAME, addr);
++                debug!(
++                    "{} (dongle_mode) connect() to {} timed out (ignored)",
++                    NAME, addr
++                );
+                 let _ = device.disconnect().await;
+             }
+         }
+@@ -4760,7 +4776,10 @@ async fn wait_for_ap_ready() {
+             return;
+         }
+         if failed.as_ref().map(|f| f.exists()).unwrap_or(false) {
+-            warn!("{} 🛜 Wi-Fi AP start failed, sending WifiStartRequest anyway", NAME);
++            warn!(
++                "{} 🛜 Wi-Fi AP start failed, sending WifiStartRequest anyway",
++                NAME
++            );
+             return;
+         }
+         tokio::time::sleep(Duration::from_millis(50)).await;
+@@ -5913,15 +5932,24 @@ impl Bluetooth {
+         state: AppState,
+         enable_companion_bt: bool,
+     ) -> Result<()> {
+-        if !enable_companion_bt {
+-            info!("{} 📱 Companion Classic BT profile: disabled", NAME);
+-            return Ok(());
+-        }
+-        if !cfg!(feature = "companion-bt") {
+-            info!(
+-                "{} 📱 Companion Classic BT profile: not built in (companion-bt feature off)",
+-                NAME
+-            );
++        if !enable_companion_bt || !cfg!(feature = "companion-bt") {
++            if !enable_companion_bt {
++                info!("{} 📱 Companion Classic BT profile: disabled", NAME);
++            } else {
++                info!(
++                    "{} 📱 Companion Classic BT profile: not built in (companion-bt feature off)",
++                    NAME
++                );
++            }
++            // The Companion agent was the only default pairing agent: without one a phone that
++            // pairs anew hangs at "Pairing...". Register the plain phone agent instead. It is kept
++            // in the same field, so the HU pairing window cleanup keeps the adapter pairable.
++            if self.companion_pairing_agent.is_none() {
++                match crate::pairing_agent::register_phone_pairing_agent(&self.session).await {
++                    Ok(handle) => self.companion_pairing_agent = Some(handle),
++                    Err(e) => warn!("{} failed to register the phone pairing agent: {}", NAME, e),
++                }
++            }
+             return Ok(());
+         }
+ 
+@@ -8094,10 +8122,11 @@ impl Bluetooth {
+         // Use the provided session and adapter instead of creating new ones.
+         // dongle_mode: wait dongle_mode_fallback_secs for the phone to open the AA RFCOMM by
+         // itself, then register the HSP stub and use the normal connect path for this session.
+-        let fallback_secs =
+-            DONGLE_MODE_FALLBACK_SECS.load(std::sync::atomic::Ordering::Relaxed);
++        let fallback_secs = DONGLE_MODE_FALLBACK_SECS.load(std::sync::atomic::Ordering::Relaxed);
+         let fallback = Duration::from_secs(fallback_secs);
+-        let (address, mut stream) = if self.dongle_mode && fallback_secs > 0 && fallback < bt_timeout
++        let (address, mut stream) = if self.dongle_mode
++            && fallback_secs > 0
++            && fallback < bt_timeout
+         {
+             match self
+                 .get_aa_profile_connection(connect.clone(), fallback, stopped)
+diff --git a/src/lib.rs b/src/lib.rs
+index ba72204..d043232 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -108,6 +108,7 @@ pub mod overlay_vars;
+ #[path = "stub/overlay_vars.rs"]
+ pub mod overlay_vars;
+ pub mod packet_fragment;
++pub mod pairing_agent;
+ pub mod phone_keepawake;
+ pub mod phone_tcp;
+ pub mod plain_link;
+diff --git a/src/main.rs b/src/main.rs
+index c262cbe..85e3381 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1486,7 +1486,10 @@ fn generate_network_conf(config: &AppConfig, input: &str, output: &str) -> std::
+     // an overlay on the persistent data partition on some images, so an
+     // unconditional write costs a flash write (and an overlay copy-up) on
+     // every boot even though the content rarely changes.
+-    if fs::read_to_string(output).map(|cur| cur == rendered).unwrap_or(false) {
++    if fs::read_to_string(output)
++        .map(|cur| cur == rendered)
++        .unwrap_or(false)
++    {
+         info!(
+             "{} 💾 Generated file unchanged, not rewritten: <bold><green>{}</>",
+             NAME, output
+diff --git a/src/pairing_agent.rs b/src/pairing_agent.rs
+new file mode 100644
+index 0000000..417a419
+--- /dev/null
++++ b/src/pairing_agent.rs
+@@ -0,0 +1,111 @@
++//! Default BlueZ pairing agent for phones, independent of the Companion Classic BT feature.
++//!
++//! Until now the only default agent aa-proxy-rs registered was the Companion one
++//! (`companion_bt::register_companion_pairing_agent`, only with `enable_companion_bt = true` and
++//! the `companion-bt` cargo feature). Without it bluetoothd has no agent to answer the phone's
++//! Secure Simple Pairing request (user confirmation / authorization), so a NEW pairing never
++//! finishes: Android stays at "Pairing..." (seen 10.12.2026 on a build without companion-bt, after
++//! the phone had to pair again because the dongle_mode alias changed). Already bonded phones are not
++//! affected, which is why it went unnoticed.
++//!
++//! This agent behaves like the Companion one did: it accepts the pairing (no display, no keyboard on
++//! a dongle), marks the device trusted so that later profile connections need no authorization, and
++//! accepts service authorization. Pairing is only possible while the adapter is pairable (always on
++//! this device, as before with Companion BT).
++use bluer::agent::{
++    Agent, AgentHandle, AuthorizeService, DisplayPasskey, DisplayPinCode,
++    ReqResult as AgentReqResult, RequestAuthorization, RequestConfirmation, RequestPasskey,
++    RequestPinCode,
++};
++use bluer::{Address, Session};
++use futures::FutureExt;
++use simplelog::*;
++
++const NAME: &str = "<i><bright-black> pairing: </>";
++
++type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
++
++async fn trust(session: Session, adapter_name: String, addr: Address) -> AgentReqResult<()> {
++    match session.adapter(&adapter_name) {
++        Ok(adapter) => match adapter.device(addr) {
++            Ok(device) => match device.set_trusted(true).await {
++                Ok(()) => info!("{} trusted phone {} on {}", NAME, addr, adapter_name),
++                Err(e) => warn!("{} failed to trust {}: {}", NAME, addr, e),
++            },
++            Err(e) => warn!("{} failed to open device {}: {}", NAME, addr, e),
++        },
++        Err(e) => warn!("{} failed to open adapter {}: {}", NAME, adapter_name, e),
++    }
++    Ok(())
++}
++
++async fn request_pin_code(req: RequestPinCode) -> AgentReqResult<String> {
++    info!(
++        "{} legacy PIN request from {}, answering 0000",
++        NAME, req.device
++    );
++    Ok("0000".to_string())
++}
++
++async fn display_pin_code(req: DisplayPinCode) -> AgentReqResult<()> {
++    info!("{} PIN {} for {}", NAME, req.pincode, req.device);
++    Ok(())
++}
++
++async fn request_passkey(req: RequestPasskey) -> AgentReqResult<u32> {
++    info!(
++        "{} passkey request from {}, answering 000000",
++        NAME, req.device
++    );
++    Ok(0)
++}
++
++async fn display_passkey(req: DisplayPasskey) -> AgentReqResult<()> {
++    info!("{} passkey {:06} for {}", NAME, req.passkey, req.device);
++    Ok(())
++}
++
++async fn request_confirmation(req: RequestConfirmation, session: Session) -> AgentReqResult<()> {
++    info!(
++        "{} confirming passkey {:06} for {}",
++        NAME, req.passkey, req.device
++    );
++    trust(session, req.adapter, req.device).await
++}
++
++async fn request_authorization(req: RequestAuthorization, session: Session) -> AgentReqResult<()> {
++    info!("{} authorizing pairing from {}", NAME, req.device);
++    trust(session, req.adapter, req.device).await
++}
++
++async fn authorize_service(req: AuthorizeService) -> AgentReqResult<()> {
++    info!(
++        "{} authorizing service {} for {}",
++        NAME, req.service, req.device
++    );
++    Ok(())
++}
++
++/// Registers the default pairing agent for phones. Keep the handle alive (dropping it unregisters).
++pub async fn register_phone_pairing_agent(session: &Session) -> Result<AgentHandle> {
++    let s1 = session.clone();
++    let s2 = session.clone();
++    let agent = Agent {
++        request_default: true,
++        request_pin_code: Some(Box::new(|req| request_pin_code(req).boxed())),
++        display_pin_code: Some(Box::new(|req| display_pin_code(req).boxed())),
++        request_passkey: Some(Box::new(|req| request_passkey(req).boxed())),
++        display_passkey: Some(Box::new(|req| display_passkey(req).boxed())),
++        request_confirmation: Some(Box::new(move |req| {
++            request_confirmation(req, s1.clone()).boxed()
++        })),
++        request_authorization: Some(Box::new(move |req| {
++            request_authorization(req, s2.clone()).boxed()
++        })),
++        authorize_service: Some(Box::new(|req| authorize_service(req).boxed())),
++        ..Default::default()
++    };
++    let handle = session.register_agent(agent).await?;
++    info!("{} registered default pairing agent for phones", NAME);
++    Ok(handle)
++}
+diff --git a/src/stub/media_tap.rs b/src/stub/media_tap.rs
+index 90154b7..7e03f14 100644
+--- a/src/stub/media_tap.rs
++++ b/src/stub/media_tap.rs
+@@ -83,7 +83,11 @@ impl MediaSink {
+ 
+ /// The tap server is not built in: log once per port and return.
+ pub async fn media_tcp_server(port: u16, label: String, _sink: MediaSink, _wait: bool) {
+-    log::debug!("media tap {} on port {} not built in (media feature off)", label, port);
++    log::debug!(
++        "media tap {} on port {} not built in (media feature off)",
++        label,
++        port
++    );
+ }
+ 
+ #[allow(dead_code)]
+diff --git a/src/web.rs b/src/web.rs
+index 1c20a9f..17c83e4 100644
+--- a/src/web.rs
++++ b/src/web.rs
+@@ -2064,7 +2064,10 @@ async fn bootdiag_handler() -> impl IntoResponse {
+         Err(e) => Response::builder()
+             .status(StatusCode::NOT_FOUND)
+             .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+-            .body(Body::from(format!("no boot report yet ({}): {}\n", BOOTDIAG_FILE, e)))
++            .body(Body::from(format!(
++                "no boot report yet ({}): {}\n",
++                BOOTDIAG_FILE, e
++            )))
+             .unwrap(),
+     }
+ }
+-- 
+2.43.0
+
