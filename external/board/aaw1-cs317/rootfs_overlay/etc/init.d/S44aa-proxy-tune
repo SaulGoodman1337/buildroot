@@ -36,6 +36,16 @@
 #                                         round is tried again within 2 s
 #   Only while no phone is connected; the Wi-Fi is on 5 GHz, so the extra
 #   paging does not compete with it.
+# v5 (10.12.2026, Daniel: "dongle mode einbauen, default machen"):
+#   dongle_mode = true                    the dongle presents itself as a wireless
+#                                         AA dongle (patch 0015: BLE advert, name
+#                                         AndroidAuto-Dongle-<serial>, no HSP stub,
+#                                         the phone connects by itself; HSP connect
+#                                         after dongle_mode_fallback_secs)
+#   btalias is removed only when it does not start with "AndroidAuto-" (phones
+#   ignore other names in dongle_mode; no btalias = AndroidAuto-Dongle-<serial>).
+#   dongle_mode_retry_ms (100) and dongle_mode_fallback_secs (10) stay at the
+#   built-in defaults and are not written. Re-pair the phone once after v5.
 #
 # Channel (every boot, /etc/cs317-kanal = dev | stabil, written by the image
 # build): dev turns latency_stats on and stats_interval to 10 s when it was 0,
@@ -87,6 +97,16 @@ case "$1" in
       set_key bt_connect_max_delay_secs 2
       touch /data/.cs317-tune-v4
       logger -t cs317-tune "v4: bt_connect_attempt_timeout_secs=$(get_key bt_connect_attempt_timeout_secs) bt_connect_max_delay_secs=$(get_key bt_connect_max_delay_secs)"
+    fi
+    if [ ! -f /data/.cs317-tune-v5 ]; then
+      set_key dongle_mode true
+      ba=$(get_key btalias | sed -E 's/^"(.*)"[[:space:]]*$/\1/')
+      if [ -n "$ba" ] && [ "${ba#AndroidAuto-}" = "$ba" ]; then
+        sed -i -E '/^[[:space:]]*btalias[[:space:]]*=/d' "$CFG"
+        logger -t cs317-tune "v5: btalias '$ba' removed (no AndroidAuto- prefix)"
+      fi
+      touch /data/.cs317-tune-v5
+      logger -t cs317-tune "v5: dongle_mode=$(get_key dongle_mode) btalias=$(get_key btalias)"
     fi
     if [ "$KANAL" = stabil ]; then
       set_key latency_stats false
