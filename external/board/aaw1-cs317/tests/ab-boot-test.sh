@@ -64,7 +64,7 @@ run() {
     up=$(cut -d. -f1 /proc/uptime)
     PATH="$T/bin:$PATH" AB_HIST="$T/hist" AB_JSON="$T/ab.json" AB_WD="$T/wd" AB_CMDLINE="$T/cmdline" \
     AB_CONF="$T/config.toml" AB_SLOTDIR="$T/slots" AB_DEADLINE=$((up + ${DL:-30})) \
-    AB_EXTRA="${EXTRA:-$T/no-extra}" AB_FAILHOOK="${FAILHOOK:-$T/no-failhook}" AB_EXTRA_WHY="$T/extra.why" \
+    AB_EXTRA="${EXTRA:-$T/no-extra}" AB_FAILHOOK="${FAILHOOK:-$T/no-failhook}" AB_FAILHOOK_MAX="${FHMAX:-10}" AB_EXTRA_WHY="$T/extra.why" \
     REBOOTED="$T/rebooted" WGET_LOG="$T/wget.log" PIDOF_OUT="${PIDOF_OUT:-}" WGET_RC="${WGET_RC:-0}" \
     $SH "$AB"
 }
@@ -147,6 +147,17 @@ exit 0
 setenv bootpart=2 upgrade_available=1 bootcount=1 bootlimit=3 ab_try=2
 PIDOF_OUT=556 WGET_RC=0 EXTRA="$T/extra-good" run 2
 [ "$(getenv upgrade_available)" = 0 ] && [ ! -e "$T/rebooted" ] && ok "extra ok: confirmed" || bad "extra ok: $(getenv upgrade_available)"
+
+# 11) fail hook that hangs is cut off after AB_FAILHOOK_MAX s, reboot still happens
+printf '#!/bin/sh
+sleep 30
+' > "$T/failhook-slow"; chmod +x "$T/failhook-slow"
+setenv bootpart=2 upgrade_available=1 bootcount=1 bootlimit=3 ab_try=2
+t0=$(date +%s)
+PIDOF_OUT=557 WGET_RC=0 EXTRA="$T/extra-bad" FAILHOOK="$T/failhook-slow" FHMAX=1 DL=5 run 2
+t1=$(date +%s)
+[ -e "$T/rebooted" ] && [ $((t1 - t0)) -lt 20 ] && ok "slow fail hook: cut off, reboot after $((t1 - t0)) s" || bad "slow fail hook: $((t1 - t0)) s, rebooted=$([ -e "$T/rebooted" ] && echo y || echo n)"
+pkill -f "$T/failhook-slow" 2>/dev/null || true
 
 # 8) ab.json is valid JSON
 if command -v python3 >/dev/null 2>&1; then
