@@ -1,0 +1,113 @@
+From 23ec58f38e823d6ef6f6400c8ef2d6af62fe7b78 Mon Sep 17 00:00:00 2001
+From: SaulGoodman1337 <4953452+SaulGoodman1337@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 06:55:27 +0000
+Subject: [PATCH] pairing_agent: register as DisplayYesNo (numeric comparison),
+ not KeyboardDisplay
+
+bluer derives the agent IO capability from the handlers that are set. With
+request_pin_code/request_passkey the phone agent was KeyboardDisplay, and
+Android could pick Passkey Entry: the phone shows a code to be typed on the
+dongle and offers only Cancel, the dongle answered RequestPasskey with
+000000, the pairing could not succeed (seen 11.12.2026 on the first attempt).
+Without keyboard handlers the agent is DisplayYesNo: numeric comparison,
+the phone shows the code with a Pair button, the dongle confirms itself.
+---
+ src/pairing_agent.rs | 48 +++++++++++++++++++-------------------------
+ 1 file changed, 21 insertions(+), 27 deletions(-)
+
+diff --git a/src/pairing_agent.rs b/src/pairing_agent.rs
+index 417a419..965d5fb 100644
+--- a/src/pairing_agent.rs
++++ b/src/pairing_agent.rs
+@@ -8,14 +8,13 @@
+ //! the phone had to pair again because the dongle_mode alias changed). Already bonded phones are not
+ //! affected, which is why it went unnoticed.
+ //!
+-//! This agent behaves like the Companion one did: it accepts the pairing (no display, no keyboard on
+-//! a dongle), marks the device trusted so that later profile connections need no authorization, and
++//! The agent registers as "DisplayYesNo" (no keyboard handlers, see register_phone_pairing_agent):
++//! the phone shows a code with a "Pair" button and the dongle confirms by itself. It marks the device trusted so that later profile connections need no authorization, and
+ //! accepts service authorization. Pairing is only possible while the adapter is pairable (always on
+ //! this device, as before with Companion BT).
+ use bluer::agent::{
+     Agent, AgentHandle, AuthorizeService, DisplayPasskey, DisplayPinCode,
+-    ReqResult as AgentReqResult, RequestAuthorization, RequestConfirmation, RequestPasskey,
+-    RequestPinCode,
++    ReqResult as AgentReqResult, RequestAuthorization, RequestConfirmation,
+ };
+ use bluer::{Address, Session};
+ use futures::FutureExt;
+@@ -39,27 +38,11 @@ async fn trust(session: Session, adapter_name: String, addr: Address) -> AgentRe
+     Ok(())
+ }
+ 
+-async fn request_pin_code(req: RequestPinCode) -> AgentReqResult<String> {
+-    info!(
+-        "{} legacy PIN request from {}, answering 0000",
+-        NAME, req.device
+-    );
+-    Ok("0000".to_string())
+-}
+-
+ async fn display_pin_code(req: DisplayPinCode) -> AgentReqResult<()> {
+     info!("{} PIN {} for {}", NAME, req.pincode, req.device);
+     Ok(())
+ }
+ 
+-async fn request_passkey(req: RequestPasskey) -> AgentReqResult<u32> {
+-    info!(
+-        "{} passkey request from {}, answering 000000",
+-        NAME, req.device
+-    );
+-    Ok(0)
+-}
+-
+ async fn display_passkey(req: DisplayPasskey) -> AgentReqResult<()> {
+     info!("{} passkey {:06} for {}", NAME, req.passkey, req.device);
+     Ok(())
+@@ -86,15 +69,18 @@ async fn authorize_service(req: AuthorizeService) -> AgentReqResult<()> {
+     Ok(())
+ }
+ 
+-/// Registers the default pairing agent for phones. Keep the handle alive (dropping it unregisters).
+-pub async fn register_phone_pairing_agent(session: &Session) -> Result<AgentHandle> {
++fn phone_agent(session: &Session) -> Agent {
+     let s1 = session.clone();
+     let s2 = session.clone();
+-    let agent = Agent {
++    Agent {
+         request_default: true,
+-        request_pin_code: Some(Box::new(|req| request_pin_code(req).boxed())),
++        // NO request_pin_code / request_passkey: bluer derives the IO capability from the set
++        // handlers, and a keyboard handler made it "KeyboardDisplay". Android then chose Passkey
++        // Entry (phone shows "enter 687598 on the other device", only "Cancel"), the dongle
++        // answered RequestPasskey with 000000 and the pairing could never succeed (Dongle-5,
++        // 11.12.2026). Without keyboard handlers the capability is "DisplayYesNo": numeric
++        // comparison, the phone shows the code with a "Pair" button, the dongle confirms by itself.
+         display_pin_code: Some(Box::new(|req| display_pin_code(req).boxed())),
+-        request_passkey: Some(Box::new(|req| request_passkey(req).boxed())),
+         display_passkey: Some(Box::new(|req| display_passkey(req).boxed())),
+         request_confirmation: Some(Box::new(move |req| {
+             request_confirmation(req, s1.clone()).boxed()
+@@ -104,8 +90,16 @@ pub async fn register_phone_pairing_agent(session: &Session) -> Result<AgentHand
+         })),
+         authorize_service: Some(Box::new(|req| authorize_service(req).boxed())),
+         ..Default::default()
+-    };
++    }
++}
++
++/// Registers the default pairing agent for phones. Keep the handle alive (dropping it unregisters).
++pub async fn register_phone_pairing_agent(session: &Session) -> Result<AgentHandle> {
++    let agent = phone_agent(session);
+     let handle = session.register_agent(agent).await?;
+-    info!("{} registered default pairing agent for phones", NAME);
++    info!(
++        "{} registered default pairing agent for phones (DisplayYesNo)",
++        NAME
++    );
+     Ok(handle)
+ }
+-- 
+2.43.0
+
