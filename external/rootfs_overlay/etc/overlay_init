@@ -4,6 +4,11 @@ USERDATA_MOUNT_POINT="/data"
 FACTORY_RESET_FLAG="$USERDATA_MOUNT_POINT/factory-reset"
 PENDING_RESTORE_ARCHIVE="$USERDATA_MOUNT_POINT/pending_restore.tar.gz"
 
+# ext4 orphan_file off before mounting (11.12.2026): a kernel >= 5.15 that
+# crashed or lost power leaves ORPHAN_PRESENT set, which the 4.19 kernel
+# cannot mount read-write. See /usr/sbin/userdata-fsfix.
+[ -x /usr/sbin/userdata-fsfix ] && /usr/sbin/userdata-fsfix
+
 echo "Mounting userdata partition..."
 mount $USERDATA_MOUNT_POINT
 

@@ -17,6 +17,10 @@ BR2_TARGET_GENERIC_GETTY_PORT="ttyS2"
 BR2_TARGET_ROOTFS_EXT2=y
 BR2_TARGET_ROOTFS_EXT2_4=y
 BR2_TARGET_ROOTFS_EXT2_SIZE="200M"
+# no orphan_file (mke2fs >= 1.47 default): a kernel >= 5.15 (mainline test
+# kernel) sets ORPHAN_PRESENT on it after an unclean stop, which 4.19 cannot
+# mount read-write (11.12.2026, see /usr/sbin/userdata-fsfix)
+BR2_TARGET_ROOTFS_EXT2_MKFS_OPTIONS="-O ^64bit,^orphan_file"
 
 # Packages
 BR2_PACKAGE_RKWIFIBT_AP625X=y
@@ -34,3 +38,8 @@ BR2_PACKAGE_SWUPDATE_INSTALL_WEBSITE=n
 # checks aa-proxy-rs, hardware watchdog) instead of S99bootcount-reset, which
 # confirmed every start that merely reached S99.
 BR2_PACKAGE_BOOTCOUNT_RESET=n
+
+# e2fsck + tune2fs for /usr/sbin/userdata-fsfix (overlay_init, 11.12.2026):
+# removes orphan_file/ORPHAN_PRESENT from userdata before the mount, so /data
+# stays mountable by 4.19 after the mainline test kernel ran on it.
+BR2_PACKAGE_E2FSPROGS=y

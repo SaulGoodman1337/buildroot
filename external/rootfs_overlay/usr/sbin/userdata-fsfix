@@ -1,0 +1,51 @@
+#!/bin/sh
+# Remove the ext4 feature orphan_file from the userdata partition before it is
+# mounted (called by /etc/overlay_init, 11.12.2026).
+#
+# Why: mke2fs >= 1.47 (buildroot host-e2fsprogs, genimage userdata.ext4 and
+# the rootfs) enables orphan_file by default. Kernels >= 5.15 (the mainline
+# test kernel 7.3.8) then set the read-only-compatible flag ORPHAN_PRESENT
+# (0x10000) while a file is unlinked-but-open and clear it only on a clean
+# unmount. After a power cut, a watchdog reset or ab-boot's reboot -f it stays
+# set. The BSP 4.19 kernel does not know 0x10000 and refuses to mount /data
+# read-write ("unsupported optional features (10000)"): /etc and /var overlays
+# then land on the rootfs, the config in /data is gone until repaired.
+# Fix: e2fsck (processes the orphan file, clears ORPHAN_PRESENT), then
+# tune2fs -O ^orphan_file. Without the feature every kernel uses the classic
+# orphan list in the superblock, which 4.19 understands. Runs only when the
+# feature is set (one time per partition, ~1-3 s on 512 MB), otherwise one
+# tune2fs -l (~10 ms). Needs e2fsprogs >= 1.47 (e2fsck, tune2fs).
+# $1 = device (default LABEL=userdata). Output goes to the console and, as
+# "userdata-fsfix:" lines, to /dev/kmsg (kernel log, also pstore).
+DEV=${1:-LABEL=userdata}
+command -v tune2fs >/dev/null 2>&1 || exit 0
+command -v e2fsck >/dev/null 2>&1 || exit 0
+# overlay_init runs as init: /proc is not mounted yet, but libblkid (LABEL=)
+# and the mount check of e2fsck/tune2fs need it. Mount it for the check and
+# unmount it again so that init's own mount -a finds the usual state.
+P=
+[ -e /proc/mounts ] || { mount -t proc proc /proc 2>/dev/null && P=1; }
+trap '[ -n "$P" ] && umount /proc 2>/dev/null' EXIT
+K=${USERDATA_FSFIX_KMSG:-/dev/kmsg}
+msg() { echo "userdata-fsfix: $*"; echo "userdata-fsfix: $*" > "$K" 2>/dev/null; }
+feat=$(tune2fs -l "$DEV" 2>/dev/null | sed -n 's/^Filesystem features:[[:space:]]*//p')
+[ -n "$feat" ] || exit 0
+case " $feat " in
+  *" orphan_file "*|*" orphan_present "*) ;;
+  *) exit 0 ;;
+esac
+msg "$DEV hat orphan_file ($feat), wird entfernt"
+e2fsck -fy "$DEV" > /tmp/userdata-fsfix.log 2>&1
+rc=$?
+msg "e2fsck Rueckgabe $rc (0 sauber, 1 repariert, >=4 Fehler)"
+if [ $rc -ge 4 ]; then
+  msg "e2fsck konnte nicht reparieren, orphan_file bleibt"
+  exit 1
+fi
+if tune2fs -O ^orphan_file "$DEV" >> /tmp/userdata-fsfix.log 2>&1; then
+  msg "orphan_file entfernt"
+else
+  msg "tune2fs -O ^orphan_file fehlgeschlagen"
+  exit 1
+fi
+exit 0
