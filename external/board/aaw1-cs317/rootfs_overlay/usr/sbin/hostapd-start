@@ -16,6 +16,10 @@
 #     The cache is ignored when the generated options or the image differ from
 #     the ones it was made for (width changed in web UI/app, new firmware).
 #   - uptime stamps of every step to /run/bootdiag.ap (RAM, for bootdiag)
+#   - (v4, 11.12.2026) 5 GHz only: the access point never falls back to 2.4 GHz
+#     (aa-proxy-rs five-ghz-only, patch 0033). When even 20 MHz does not come up
+#     the whole sequence is retried (RETRIES x, 3 s apart) before /run/ap-failed
+#     is written; the cached width is not trusted again for the retries.
 #   - runs in the background (interfaces.in) and signals the result with
 #     /run/ap-ready or /run/ap-failed; aa-proxy-rs waits for it before it
 #     sends the Wi-Fi credentials to the phone (patch 0022)
@@ -122,5 +126,26 @@ try 20
 rc=$?
 stamp "fallback 20 MHz rc=$rc"
 logger -t hostapd-start "fallback 20 MHz start rc=$rc"
-if [ $rc = 0 ]; then touch /run/ap-ready; remember 20; else touch /run/ap-failed; why; fi
-exit $rc
+if [ $rc = 0 ]; then touch /run/ap-ready; remember 20; exit 0; fi
+why
+# 5 GHz only: never switch the band, try again (driver/firmware may still be coming up)
+RETRIES=${HOSTAPD_RETRIES:-10}
+n=1
+while [ $n -le $RETRIES ]; do
+  stop_ap
+  sleep ${HOSTAPD_RETRY_SLEEP:-3}
+  stamp "retry $n/$RETRIES 20 MHz"
+  if try 20; then
+    touch /run/ap-ready
+    stamp "AP up 20 MHz after retry $n"
+    logger -t hostapd-start "AP up at 20 MHz after retry $n/$RETRIES"
+    remember 20
+    exit 0
+  fi
+  logger -t hostapd-start "retry $n/$RETRIES: 5 GHz AP did not come up"
+  why
+  n=$((n + 1))
+done
+stop_ap
+touch /run/ap-failed
+exit 1

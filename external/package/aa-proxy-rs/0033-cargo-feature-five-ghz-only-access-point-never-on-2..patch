@@ -1,0 +1,158 @@
+From 207ae2091295b58bd831cec6360b34081fea3b14 Mon Sep 17 00:00:00 2001
+From: SaulGoodman1337 <4953452+SaulGoodman1337@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 08:37:11 +0000
+Subject: [PATCH] cargo feature five-ghz-only: access point never on 2.4 GHz
+
+With the feature (off by default) the band is not a setting: band is always
+"5", channel is forced into 36..=165 (else 36), wifi_version 1 and 3 (2.4 GHz
+only modes) become 5. Applied at load and on every config update through the
+web API; the schema (/config-data, settings page) does not offer band. No
+detection, no fallback to 2.4 GHz: Bluetooth and the access point disturb
+each other there.
+---
+ Cargo.toml    |  5 ++++
+ src/config.rs | 67 ++++++++++++++++++++++++++++++++++++++++++++++++---
+ src/web.rs    |  6 ++++-
+ 3 files changed, 74 insertions(+), 4 deletions(-)
+
+diff --git a/Cargo.toml b/Cargo.toml
+index 378027b..e809604 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -42,6 +42,11 @@ mitm = ["dep:rustls", "dep:rustls-pki-types"]
+ # units that want to see a media device first. On by default. Without it the
+ # `legacy` key is gone and the dongle always presents the accessory gadget directly.
+ legacy-usb = []
++# Wi-Fi access point only on 5 GHz (off by default, on for the CS317 dongle): the `band` setting is
++# not offered, `band` is always "5" and `channel` always a 5 GHz channel (36..=165, else 36), the
++# 2.4-only Wi-Fi modes (wifi_version 1 and 3) become 5. No detection, no fallback: on 2.4 GHz the
++# Bluetooth link to the phone and the access point disturb each other (Daniel 11.12.2026).
++five-ghz-only = []
+ # NOTE: the real HU-via-USB-gadget path (src/usb_functionfs.rs) currently
+ # only works in builds *without* this feature — see the module docs there.
+ # With `io-uring` active, only DHU/TCP head-unit-emulator mode works;
+diff --git a/src/config.rs b/src/config.rs
+index 3a07308..1804654 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -1298,15 +1298,22 @@ impl Default for AppConfig {
+             action_requested: None,
+             ev_connector_types: EvConnectorTypes::default(),
+             enable_ssh: true,
+-            wifi_version: get_latest_wifi_version_from(&iw_cache).unwrap_or(1),
+-            band: if supports_5ghz_wifi_cached(&iw_cache) {
++            wifi_version: {
++                let v = get_latest_wifi_version_from(&iw_cache).unwrap_or(1);
++                if cfg!(feature = "five-ghz-only") && (v == 1 || v == 3) {
++                    5
++                } else {
++                    v
++                }
++            },
++            band: if cfg!(feature = "five-ghz-only") || supports_5ghz_wifi_cached(&iw_cache) {
+                 // Eventually: Add check for 6 GHz
+                 "5".to_string()
+             } else {
+                 "2.4".to_string()
+             },
+             country_code: "US".to_string(),
+-            channel: if supports_5ghz_wifi_cached(&iw_cache) {
++            channel: if cfg!(feature = "five-ghz-only") || supports_5ghz_wifi_cached(&iw_cache) {
+                 // Eventually: Add check for 6 GHz
+                 36
+             } else {
+@@ -1491,9 +1498,27 @@ impl AppConfig {
+         #[allow(unused_mut)]
+         let mut cfg: Self = file_config.unwrap();
+         cfg.drop_unbuilt_modes();
++        cfg.normalize_wifi();
+         Ok(cfg)
+     }
+ 
++    /// Builds with the "five-ghz-only" feature never run the access point on 2.4 GHz: whatever
++    /// the config file (or the web UI/app) says, band is "5", the channel a 5 GHz one and the
++    /// Wi-Fi mode one that can do 5 GHz. A no-op without the feature.
++    pub fn normalize_wifi(&mut self) {
++        #[cfg(feature = "five-ghz-only")]
++        {
++            self.band = "5".to_string();
++            if !(36..=165).contains(&self.channel) {
++                self.channel = 36;
++            }
++            // 1 = 802.11b and 3 = 802.11g exist on 2.4 GHz only
++            if self.wifi_version == 1 || self.wifi_version == 3 {
++                self.wifi_version = 5;
++            }
++        }
++    }
++
+     /// Builds without the "mitm" / "legacy-usb" features have no code for these modes.
+     /// The keys stay in config.toml with `false` (written by `save`), so an older image on
+     /// the other A/B slot that still has the code reads the value that works here.
+@@ -1823,6 +1848,11 @@ impl AppConfig {
+         for t in parsed.titles.iter_mut() {
+             t.values.shift_remove("legacy");
+         }
++        // 5 GHz only: the band is not a setting
++        #[cfg(feature = "five-ghz-only")]
++        for t in parsed.titles.iter_mut() {
++            t.values.shift_remove("band");
++        }
+         Ok(parsed)
+     }
+ }
+@@ -1851,3 +1881,34 @@ mod unbuilt_modes_tests {
+         assert_eq!(c.legacy, cfg!(feature = "legacy-usb"));
+     }
+ }
++
++#[cfg(test)]
++mod five_ghz_only_tests {
++    use super::*;
++
++    #[test]
++    fn five_ghz_only_forces_band_channel_and_mode() {
++        let mut c = AppConfig::default();
++        c.band = "2.4".into();
++        c.channel = 6;
++        c.wifi_version = 3;
++        c.normalize_wifi();
++        if cfg!(feature = "five-ghz-only") {
++            assert_eq!((c.band.as_str(), c.channel, c.wifi_version), ("5", 36, 5));
++            c.channel = 149;
++            c.wifi_version = 4;
++            c.normalize_wifi();
++            assert_eq!((c.band.as_str(), c.channel, c.wifi_version), ("5", 149, 4));
++            let d = AppConfig::default();
++            assert_eq!((d.band.as_str(), d.channel), ("5", 36));
++            let j = AppConfig::load_config_json().unwrap();
++            fn has(t: &ConfigValues, k: &str) -> bool {
++                t.values.contains_key(k) || t.subsections.iter().any(|s| has(s, k))
++            }
++            assert!(!j.titles.iter().any(|t| has(t, "band")));
++            assert!(j.titles.iter().any(|t| has(t, "channel")));
++        } else {
++            assert_eq!((c.band.as_str(), c.channel, c.wifi_version), ("2.4", 6, 3));
++        }
++    }
++}
+diff --git a/src/web.rs b/src/web.rs
+index 17c83e4..1f84126 100644
+--- a/src/web.rs
++++ b/src/web.rs
+@@ -2733,7 +2733,11 @@ async fn set_config(
+             .into_response();
+     }
+ 
+-    let new_cfg: AppConfig = match serde_json::from_value(raw_cfg) {
++    let new_cfg: AppConfig = match serde_json::from_value::<AppConfig>(raw_cfg).map(|mut c| {
++        c.drop_unbuilt_modes();
++        c.normalize_wifi();
++        c
++    }) {
+         Ok(cfg) => cfg,
+         Err(err) => {
+             return (
+-- 
+2.43.0
+

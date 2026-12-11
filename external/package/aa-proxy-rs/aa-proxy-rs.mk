@@ -52,7 +52,7 @@ ifeq ($(findstring aaw1-cs317,$(CONFIG_DIR)),aaw1-cs317)
 # (Daniel 10.12.2026: "legacy und mitm komplett rausbauen").
 # Also without media, overlay, companion-bt and the built-in web UI: the HTTP
 # API stays, "/" serves the board's own page (/usr/share/aa-proxy-rs/www).
-AA_PROXY_RS_CARGO_BUILD_OPTS += --no-default-features
+AA_PROXY_RS_CARGO_BUILD_OPTS += --no-default-features --features five-ghz-only
 # Daniel's values instead of the upstream defaults in the image's config.toml
 # (one source with S38aa-proxy-tune v6/v7: cs317-defaults.toml, "key = value").
 AA_PROXY_RS_CS317_DEFAULTS = $(BR2_EXTERNAL_AA_PROXY_OS_PATH)/board/aaw1-cs317/rootfs_overlay/usr/share/aa-proxy-rs/cs317-defaults.toml
