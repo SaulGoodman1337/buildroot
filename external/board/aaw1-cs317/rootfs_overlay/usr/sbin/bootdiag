@@ -77,7 +77,8 @@ kernel_phase() {
     /Booting Linux/ || /Freeing unused kernel memory/ || /Run .* as init process/ ||
     /random: crng init done/ || /Firmware up/ || /dhd_bus_devreset|dhd_conf_set_country|Country code/ ||
     /brcmfmac: .*Firmware: |brcmf_c_process_clm_blob|mmc1: new |mmc_host mmc1: Bus speed|BCM: using BD address|cpufreq|pstore/ ||
-    /wlan0:/ && !s++ || /dwc3/ && !d++ || /mmcblk0: mmc0/ || /EXT4-fs \(mmcblk0p[12]\): mounted/ ||
+    /wlan0:/ && !s++ || /dwc3/ && !d++ || /mmcblk0: mmc0/ || /EXT4-fs \(mmcblk0p[123]\): (mounted|couldn.t mount)/ || /userdata-fsfix:/ ||
+    /target channel/ ||
     /Bluetooth: hci0/ && !b++ || /usb .* new high-speed/ || /configfs-gadget/ && !g++ {
       printf "%8.2f  kernel: %s\n", $1, substr($0, index($0, " ") + 1, 100)
     }'
@@ -109,6 +110,15 @@ init_phase() {
   echo; echo "=== dmesg"; dmesg
   echo; echo "=== hostapd ($HLOG)"; cat $HLOG 2>/dev/null
   echo; echo "=== iw dev wlan0 info"; iw dev wlan0 info 2>&1
+  # 11.12.2026: /data unmounted (ext4 orphan_present from a mainline kernel)
+  # put the AP on 2.4 GHz unnoticed; both now stand in every report
+  echo; echo "=== /data und WLAN-Band"
+  if grep -q " /data " /proc/mounts; then echo "/data:    $(grep ' /data ' /proc/mounts)"
+  else echo "/data:    NICHT EINGEHAENGT (Config und Kopplung nur im Root-Dateisystem)"; fi
+  echo "features: $(tune2fs -l "$(grep ' /data ' /proc/mounts | cut -d' ' -f1 | grep . || echo /dev/mmcblk0p3)" 2>/dev/null | sed -n 's/^Filesystem features:[[:space:]]*//p')"
+  echo "fsfix:    $(dmesg | grep -m3 "userdata-fsfix:" | tr "\n" ";")"
+  echo "hostapd:  $(grep -E '^(hw_mode|channel|ieee80211ac|ieee80211n)=' /var/run/hostapd.conf 2>/dev/null | tr '\n' ' ')"
+  echo "config:   $(grep -E '^[[:space:]]*(band|channel|wifi_version|wifi_channel_width)[[:space:]]*=' /etc/aa-proxy-rs/config.toml 2>/dev/null | tr -d ' ' | tr '\n' ' ')"
   echo; echo "=== syslog"; logread 2>/dev/null || cat /var/log/messages 2>/dev/null
   echo; echo "=== aa-proxy-rs.log (dieser Lauf)"; aalog | sed 's/\x1b\[[0-9;]*m//g'
   echo; echo "=== ps"; ps

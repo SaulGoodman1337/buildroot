@@ -5,7 +5,7 @@
 #  - at build time aa-proxy-rs.mk writes them into the image's
 #    /etc/aa-proxy-rs/config.toml (lower dir), so a config.toml that is
 #    missing on /data (fresh /data, deleted upper copy) still has them;
-#  - S44aa-proxy-tune v6 writes them ONCE into an existing config.toml on
+#  - S38aa-proxy-tune v6 (S44 until 11.12.) writes them ONCE into an existing config.toml on
 #    /data. Afterwards every value stays changeable in the web UI/app.
 # Format: one "key = value" per line, top-level keys only, TOML values.
 
@@ -37,3 +37,13 @@ bt_connect_max_delay_secs = 2
 # Dongle mode (tune v5, Daniel 10.12. 11:02 "default machen"); pairing works
 # again with patch 0030 (default BlueZ pairing agent).
 dongle_mode = true
+
+# Wi-Fi band (11.12.2026): 5 GHz channel 36, 802.11ac. Without these keys
+# aa-proxy-rs detects them with `iw list` in S39cfg-prepare at ~1.6 s, while
+# the bcmdhd firmware is still off (WLAN ON only at ~2.9 s); the driver then
+# lists only 2.4 GHz and the AP comes up on 2.4 GHz channel 6, 20 MHz
+# (Dongle-5 on 11.12.: video late p99 876 ms instead of 34 ms, ping radio <->
+# phone median 20 instead of 5 ms, peaks 1.3 s).
+band = "5"
+channel = 36
+wifi_version = 5

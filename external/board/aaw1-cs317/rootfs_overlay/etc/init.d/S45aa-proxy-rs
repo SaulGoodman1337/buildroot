@@ -7,7 +7,8 @@
 # (was S93, after dropbear, dnsmasq and swupdate), while hostapd still comes
 # up in the background (interfaces.in). AA_PROXY_AP_READY_FILE makes
 # aa-proxy-rs hold the WifiStartRequest until the AP is up (patch 0022).
-# S44aa-proxy-tune (was S92) still runs right before it.
+# S38aa-proxy-tune (S44 on 10.12., S92 before) runs before it, since 11.12.
+# even before S39cfg-prepare.
 export AA_PROXY_AP_READY_FILE=/run/ap-ready
 export AA_PROXY_AP_FAILED_FILE=/run/ap-failed
 #

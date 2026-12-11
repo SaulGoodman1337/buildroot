@@ -1,6 +1,6 @@
 #!/bin/sh
-# CS317: latency tuning of the aa-proxy-rs config (runs before S45aa-proxy-rs;
-# S92 before 10.12.2026).
+# CS317: latency tuning of the aa-proxy-rs config (S38 since 11.12.2026, before
+# S39cfg-prepare generates hostapd.conf from it; S44 on 10.12., S92 before).
 # The config lives in the /etc overlay on /data, so a new image default would
 # never reach an existing config.toml. Each tuning version is applied ONCE
 # (marker in /data) and left alone afterwards, so every value can be changed
@@ -58,6 +58,14 @@
 #   btalias without "AndroidAuto-" is removed like in v5.
 #   Applied again on any boot that finds legacy = true AND plain_link = false
 #   (= config.toml recreated with upstream defaults), marker or not.
+# v7 (11.12.2026): band = "5", channel = 36, wifi_version = 5
+#   (cs317-defaults.toml). Without the keys aa-proxy-rs detects the band in
+#   S39cfg-prepare while the bcmdhd firmware is still off; the driver lists
+#   only 2.4 GHz then and the AP came up on 2.4 GHz channel 6 (Dongle-5,
+#   11.12.: video late p99 876 ms instead of 34 ms). Written when band is
+#   missing, or when it is the detection fallback 2.4 GHz with channel 6;
+#   any other band/channel set in the web UI/app stays. Runs as S38 so the
+#   very first start with this image already gets hostapd.conf on 5 GHz.
 #
 # Channel (every boot, /etc/cs317-kanal = dev | stabil, written by the image
 # build): dev turns latency_stats on and stats_interval to 10 s when it was 0,
@@ -139,6 +147,19 @@ case "$1" in
       fi
       touch /data/.cs317-tune-v6
       logger -t cs317-tune "v6: legacy=$(get_key legacy) accessory_start=$(get_key usb_gadget_require_accessory_start) plain_link=$(get_key plain_link) mitm=$(get_key mitm) dongle_mode=$(get_key dongle_mode)"
+    fi
+    if [ ! -f /data/.cs317-tune-v7 ] && [ -f "$DEF" ]; then
+      b=$(get_key band | tr -d '"')
+      c=$(get_key channel)
+      if [ -z "$b" ] || { [ "$b" = 2.4 ] && [ "${c:-6}" = 6 ]; }; then
+        set_key band '"5"'
+        set_key channel 36
+        set_key wifi_version 5
+        logger -t cs317-tune "v7: band '${b:-}' channel '${c:-}' -> band=$(get_key band) channel=$(get_key channel) wifi_version=$(get_key wifi_version)"
+      else
+        logger -t cs317-tune "v7: band=$b channel=$c set by hand, left alone"
+      fi
+      touch /data/.cs317-tune-v7
     fi
     if [ "$KANAL" = stabil ]; then
       set_key latency_stats false
