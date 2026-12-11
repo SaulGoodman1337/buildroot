@@ -20,16 +20,31 @@
 DEV=${1:-LABEL=userdata}
 command -v tune2fs >/dev/null 2>&1 || exit 0
 command -v e2fsck >/dev/null 2>&1 || exit 0
-# overlay_init runs as init: /proc is not mounted yet, but libblkid (LABEL=)
-# and the mount check of e2fsck/tune2fs need it. Mount it for the check and
-# unmount it again so that init's own mount -a finds the usual state.
-P=
-[ -e /proc/mounts ] || { mount -t proc proc /proc 2>/dev/null && P=1; }
-trap '[ -n "$P" ] && umount /proc 2>/dev/null' EXIT
+# overlay_init runs as init: neither /proc nor /sys is mounted yet, but libblkid
+# (LABEL=) and e2fsck/tune2fs need them. Mount what is missing for the check and
+# unmount it again so that init's own sysinit (mount -t proc, mount -a) finds
+# the usual state.
+M=
+[ -e /proc/mounts ] || { mount -t proc proc /proc 2>/dev/null && M="$M /proc"; }
+[ -d /sys/class ] || { mount -t sysfs sysfs /sys 2>/dev/null && M="/sys$M"; }
+trap 'for m in $M; do umount $m 2>/dev/null; done' EXIT
 K=${USERDATA_FSFIX_KMSG:-/dev/kmsg}
 msg() { echo "userdata-fsfix: $*"; echo "userdata-fsfix: $*" > "$K" 2>/dev/null; }
 feat=$(tune2fs -l "$DEV" 2>/dev/null | sed -n 's/^Filesystem features:[[:space:]]*//p')
-[ -n "$feat" ] || exit 0
+if [ -z "$feat" ]; then
+  # LABEL= not resolvable by libblkid at this point: look for the label in the
+  # eMMC partitions ourselves
+  case "$DEV" in
+    LABEL=*)
+      for d in /dev/mmcblk*p*; do
+        [ -b "$d" ] || continue
+        tune2fs -l "$d" 2>/dev/null | grep -q "^Filesystem volume name:[[:space:]]*${DEV#LABEL=}\$" || continue
+        DEV=$d; break
+      done
+      feat=$(tune2fs -l "$DEV" 2>/dev/null | sed -n 's/^Filesystem features:[[:space:]]*//p') ;;
+  esac
+fi
+[ -n "$feat" ] || { msg "$DEV nicht lesbar, userdata-fsfix uebersprungen"; exit 0; }
 case " $feat " in
   *" orphan_file "*|*" orphan_present "*) ;;
   *) exit 0 ;;
