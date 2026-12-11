@@ -10,6 +10,15 @@ CONFIG_PRINTK=y
 CONFIG_PRINTK_TIME=y
 CONFIG_BUG=y
 CONFIG_ELF_CORE=y
+# 32-bit time_t syscalls (nanosleep, clock_gettime, futex, ppoll, select ...
+# *_time32). allnoconfig answers this "default !64BIT || COMPAT" option with n,
+# but the ARM32 userland of this image still uses them: aa-proxy-rs calls glibc
+# nanosleep(); without this option std::thread::sleep got ENOSYS and the
+# "aa-proxy-watchdog" thread panicked ("assertion left == right failed,
+# left: 38, right: 4") ~3 s after the start, so aa-proxy-rs was gone and the
+# A/B trial start failed (ML-1/ML-2, 10.-11.12.2026). Reproduced in QEMU
+# (virt, cortex-a15, ML-2 rootfs) with and without the option.
+CONFIG_COMPAT_32BIT_TIME=y
 CONFIG_FUTEX=y
 CONFIG_EPOLL=y
 CONFIG_SIGNALFD=y

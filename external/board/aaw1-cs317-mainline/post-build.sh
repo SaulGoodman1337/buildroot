@@ -34,3 +34,14 @@ rm -f "$T/usr/bin/brcm_patchram_plus"
 
 # Kernel variant marker for bootdiag/app/support
 echo "mainline $(ls "$T/lib/modules" 2>/dev/null | head -n 1)" > "$T/etc/cs317-kernel"
+
+# Guard (11.12.2026): the userland of this image needs the 32-bit time_t
+# syscalls. Without CONFIG_COMPAT_32BIT_TIME nanosleep & co. return ENOSYS and
+# the image does not come up (ML-1/ML-2). kernel.config comes from
+# savedefconfig (symbols at their default are omitted), so check the final .config.
+for c in "${BUILD_DIR:-.}"/linux-*/.config; do
+  [ -f "$c" ] || continue
+  for o in COMPAT_32BIT_TIME FUTEX EPOLL TIMERFD EVENTFD SIGNALFD INOTIFY_USER; do
+    grep -q "^CONFIG_$o=y" "$c" || { echo "post-build: CONFIG_$o=y fehlt in $c" >&2; exit 1; }
+  done
+done
